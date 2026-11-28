@@ -353,7 +353,7 @@ void BrowseScreen::build_header(lv_obj_t* parent) {
     // Logo: the red rounded play button and the wordmark.
     logo_ = lv_obj_create(header_);
     style_plain(logo_);
-    lv_obj_set_size(logo_, 86, kHeaderH);
+    lv_obj_set_size(logo_, 112, kHeaderH);  // fits "ZeroTube"; the chips start at ~x 124
     lv_obj_set_pos(logo_, 6, 0);
     auto* badge = lv_obj_create(logo_);
     style_plain(badge);
