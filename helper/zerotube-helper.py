@@ -170,13 +170,146 @@ def cmd_feed(req):
     url = FEEDS.get(name)
     if not url:
         raise ValueError("unknown feed " + name)
+    limit = int(req.get("limit") or 30)
     if name != "home" and not signed_in():
         return {"items": [], "needs_signin": True}
-    items = flat_list(url, int(req.get("limit") or 30))
-    out = {"items": items}
-    if name == "home" and not items and not signed_in():
-        out["needs_signin"] = True
+    if name == "home" and not signed_in():
+        # Signed out, :ytrec is always empty: show what is popular nearby.
+        items = popular_nearby(limit)
+        return {"items": items, "popular": True, "needs_signin": not items}
+    items = flat_list(url, limit)
+    if name == "home" and not items:
+        # Signed in with watch history off (or no history yet) is empty too.
+        return {"items": popular_nearby(limit), "popular": True}
+    return {"items": items}
+
+
+# ---- popular near you (signed-out home) -------------------------------------
+# Signed out, YouTube's home feed is empty ("Try searching to get started").
+# Its own topic channels still follow the viewer's country, which YouTube reads
+# from the IP address, so they stand in for a home feed. No location lookup.
+
+POPULAR_CHANNELS = (
+    "UCYfdidRxbB8Qhf0Nx7ioOYw",  # News
+    "UCEgdi0XIXXZ-qJOFPf4JSKw",  # Sports
+    "UC-9-kyTW8ZkZNDHQJ6FgpwQ",  # Music (often playlists only signed out)
+)
+WEB_CLIENT = {"clientName": "WEB", "clientVersion": "2.20261120.01.00", "hl": "en"}
+
+
+def innertube_browse(browse_id):
+    body = json.dumps({"context": {"client": WEB_CLIENT}, "browseId": browse_id}).encode()
+    req = urllib.request.Request(
+        "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false", data=body,
+        headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.load(r)
+
+
+def parse_count(text):
+    m = re.match(r"([\d.]+)\s*([KMB]?)", text.replace(",", ""))
+    if not m:
+        return 0
+    try:
+        return int(float(m.group(1)) * {"": 1, "K": 1e3, "M": 1e6, "B": 1e9}[m.group(2)])
+    except ValueError:
+        return 0
+
+
+def parse_clock(text):
+    parts = text.strip().split(":")
+    if len(parts) < 2 or not all(p.isdigit() for p in parts):
+        return 0
+    total = 0
+    for p in parts:
+        total = total * 60 + int(p)
+    return total
+
+
+def renderer_item(r):
+    vid = r.get("videoId") or ""
+    if len(vid) != 11:
+        return None
+    views = text_of(r.get("viewCountText"))
+    badges = json.dumps(r.get("badges") or [])
+    return {
+        "id": vid,
+        "title": text_of(r.get("title")),
+        "channel": text_of(r.get("ownerText") or r.get("longBylineText")),
+        "duration": parse_clock(text_of(r.get("lengthText"))),
+        "views": parse_count(views),
+        "live": "watching" in views or "LIVE_NOW" in badges,
+        "kind": "video",
+    }
+
+
+def lockup_item(l):
+    vid = l.get("contentId") or ""
+    if len(vid) != 11:
+        return None
+    meta = (l.get("metadata") or {}).get("lockupMetadataViewModel") or {}
+    rows = ((meta.get("metadata") or {}).get("contentMetadataViewModel") or {}).get("metadataRows") or []
+    texts = [[(p.get("text") or {}).get("content") or "" for p in r.get("metadataParts") or []] for r in rows]
+    views, live, duration = 0, False, 0
+    for row in texts[1:]:
+        for t in row:
+            if "watching" in t or "view" in t:
+                views = parse_count(t)
+                live = live or "watching" in t
+    for badge in re.findall(r'"text": "([^"]*)"', json.dumps(l.get("contentImage") or {})):
+        live = live or badge.upper() == "LIVE"
+        duration = parse_clock(badge) or duration
+    return {
+        "id": vid,
+        "title": (meta.get("title") or {}).get("content") or "",
+        "channel": texts[0][0] if texts and texts[0] else "",
+        "duration": duration,
+        "views": views,
+        "live": live,
+        "kind": "video",
+    }
+
+
+def page_videos(obj, out):
+    """Every video on a browse page, in page order."""
+    if isinstance(obj, dict):
+        r = obj.get("videoRenderer")
+        if isinstance(r, dict):
+            out.append(renderer_item(r))
+        l = obj.get("lockupViewModel")
+        if isinstance(l, dict) and l.get("contentType") == "LOCKUP_CONTENT_TYPE_VIDEO":
+            out.append(lockup_item(l))
+        for v in obj.values():
+            page_videos(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            page_videos(v, out)
     return out
+
+
+def popular_nearby(limit):
+    columns = [None] * len(POPULAR_CHANNELS)
+
+    def fetch(i):
+        try:
+            columns[i] = [it for it in page_videos(innertube_browse(POPULAR_CHANNELS[i]), []) if it]
+        except Exception as exc:
+            log("popular", POPULAR_CHANNELS[i], exc)
+
+    threads = [threading.Thread(target=fetch, args=(i,)) for i in range(len(POPULAR_CHANNELS))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    columns = [c for c in columns if c]
+    items, seen = [], set()
+    # Interleave the channels so news and sport alternate instead of 20 news in a row.
+    for row in range(max((len(c) for c in columns), default=0)):
+        for col in columns:
+            if row < len(col) and col[row]["id"] not in seen:
+                seen.add(col[row]["id"])
+                items.append(col[row])
+    return items[:limit]
 
 
 # ---- thumbnails ------------------------------------------------------------

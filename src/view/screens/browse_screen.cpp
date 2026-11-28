@@ -44,6 +44,7 @@ constexpr int kHeaderH = 28;
 constexpr int kHintH = 15;
 constexpr int kBodyH = 170 - kHeaderH - kHintH;
 constexpr int kRowH = 42;
+constexpr int kNoteH = 30;  // "no sign-in needed" note above the signed-out home list
 constexpr int kThumbW = 64;
 constexpr int kThumbH = 36;
 
@@ -68,6 +69,7 @@ struct ListState {
     bool loaded = false;
     bool loading = false;
     bool needs_signin = false;
+    bool popular = false;  // signed-out home: popular near you, not personal picks
     std::string error;
     int selected = 0;
 };
@@ -167,6 +169,7 @@ void load_list(int list, const std::string& feed_or_query) {
         } else {
             l.items = net::parse_videos(reply);
             l.needs_signin = reply.value("needs_signin", false);
+            l.popular = reply.value("popular", false);
             l.selected = 0;
             std::vector<std::string> ids;
             for (const auto& v : l.items) ids.push_back(v.id);
@@ -541,8 +544,13 @@ void BrowseScreen::rebuild_body() {
         build_message(view::ICON_WARNING, "Couldn't load", (l.error + "\nR to try again").c_str());
         return;
     }
+    if (l.needs_signin && list == kHome) {
+        build_message(view::ICON_MAGNIFYING_GLASS, "No sign-in needed",
+                      "Search for videos and watch right away without signing in. Press S to search.");
+        return;
+    }
     if (l.needs_signin) {
-        build_message(view::ICON_USER_CIRCLE, list == kHome ? "Videos picked for you" : "Your subscriptions",
+        build_message(view::ICON_USER_CIRCLE, "Your subscriptions",
                       "Sign in on the Account tab (3) to see them. S searches without signing in.");
         return;
     }
@@ -570,6 +578,19 @@ void BrowseScreen::build_list(int list) {
 
     auto& yt = net::YouTube::instance();
     int y = 0;
+    if (list == kHome && l.popular && !yt.signed_in()) {
+        // Users took the old "sign in" screen to mean sign-in was required.
+        auto* note = make_label(scroller, f_small_, kText,
+                                "Search for videos and watch right away without signing in");
+        lv_obj_set_pos(note, 8, 2);
+        lv_obj_set_width(note, kW - 16);
+        lv_label_set_long_mode(note, LV_LABEL_LONG_DOT);
+        auto* sub = make_label(scroller, f_small_, kMuted, "Press S to search  \xC2\xB7  Popular near you below");
+        lv_obj_set_pos(sub, 8, 15);
+        lv_obj_set_width(sub, kW - 16);
+        lv_label_set_long_mode(sub, LV_LABEL_LONG_DOT);
+        y = kNoteH;
+    }
     for (const auto& v : l.items) {
         Row row;
         row.vid = v.id;
@@ -635,7 +656,11 @@ void BrowseScreen::select_row(int index, bool scroll) {
     l.selected = std::clamp(index, 0, static_cast<int>(rows_.size()) - 1);
     auto* row = rows_[l.selected].obj;
     lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-    if (scroll) lv_obj_scroll_to_view(row, LV_ANIM_OFF);
+    if (scroll && l.selected == 0) {
+        lv_obj_scroll_to_y(lv_obj_get_parent(row), 0, LV_ANIM_OFF);  // keep the note above row 0 in view
+    } else if (scroll) {
+        lv_obj_scroll_to_view(row, LV_ANIM_OFF);
+    }
 }
 
 void BrowseScreen::thumbnail_ready(const std::string& vid) {
