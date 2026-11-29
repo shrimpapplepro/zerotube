@@ -32,11 +32,27 @@ constexpr uint32_t kText = 0xf1f1f1;
 constexpr uint32_t kMuted = 0xaaaaaa;
 constexpr uint32_t kChip = 0x272727;
 constexpr uint32_t kChipActive = 0xf1f1f1;
-constexpr uint32_t kSelected = 0x272727;
+// The selected row: a lighter fill plus a red bar on its left edge. The fill
+// alone (0x272727 on 0x0f0f0f) was too faint to find on the LCD.
+constexpr uint32_t kSelected = 0x3f3f3f;
+constexpr int kSelectedBarW = 3;
 constexpr uint32_t kPlaceholder = 0x222222;
 constexpr uint32_t kSearchBg = 0x121212;
 constexpr uint32_t kSearchBorder = 0x303030;
 constexpr uint32_t kLink = 0x3ea6ff;
+
+void style_selectable(lv_obj_t* row) {
+    lv_obj_set_style_bg_color(row, lv_color_hex(kSelected), 0);
+    lv_obj_set_style_border_side(row, LV_BORDER_SIDE_LEFT, 0);
+    lv_obj_set_style_border_width(row, kSelectedBarW, 0);
+    lv_obj_set_style_border_color(row, lv_color_hex(kRed), 0);
+}
+
+void set_selected(lv_obj_t* row, bool selected) {
+    const lv_opa_t opa = selected ? LV_OPA_COVER : LV_OPA_TRANSP;
+    lv_obj_set_style_bg_opa(row, opa, 0);
+    lv_obj_set_style_border_opa(row, opa, 0);
+}
 
 // ---- layout (320x170) -----------------------------------------------------
 constexpr int kW = 320;
@@ -599,8 +615,8 @@ void BrowseScreen::build_list(int list) {
         lv_obj_set_size(r, kW - 4, kRowH);
         lv_obj_set_pos(r, 2, y);
         lv_obj_set_style_radius(r, 8, 0);
-        lv_obj_set_style_bg_color(r, lv_color_hex(kSelected), 0);
-        lv_obj_set_style_bg_opa(r, LV_OPA_TRANSP, 0);
+        style_selectable(r);
+        set_selected(r, false);
         row.obj = r;
 
         auto* thumb = lv_image_create(r);
@@ -651,11 +667,11 @@ void BrowseScreen::select_row(int index, bool scroll) {
     if (rows_.empty() || shown_list_ < 0) return;
     auto& l = S().lists[shown_list_];
     if (l.selected >= 0 && l.selected < static_cast<int>(rows_.size())) {
-        lv_obj_set_style_bg_opa(rows_[l.selected].obj, LV_OPA_TRANSP, 0);
+        set_selected(rows_[l.selected].obj, false);
     }
     l.selected = std::clamp(index, 0, static_cast<int>(rows_.size()) - 1);
     auto* row = rows_[l.selected].obj;
-    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+    set_selected(row, true);
     if (scroll && l.selected == 0) {
         lv_obj_scroll_to_y(lv_obj_get_parent(row), 0, LV_ANIM_OFF);  // keep the note above row 0 in view
     } else if (scroll) {
@@ -756,8 +772,8 @@ void BrowseScreen::build_account() {
         lv_obj_set_size(r, kW - 4, 20);
         lv_obj_set_pos(r, 2, y);
         lv_obj_set_style_radius(r, 6, 0);
-        lv_obj_set_style_bg_color(r, lv_color_hex(kSelected), 0);
-        lv_obj_set_style_bg_opa(r, static_cast<int>(i) == s.menu_selected ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        style_selectable(r);
+        set_selected(r, static_cast<int>(i) == s.menu_selected);
         auto* ic = make_label(r, f_icon_, kText, icon);
         lv_obj_align(ic, LV_ALIGN_LEFT_MID, 16, 0);
         auto* t = make_label(r, f_title_, color, label.c_str());
