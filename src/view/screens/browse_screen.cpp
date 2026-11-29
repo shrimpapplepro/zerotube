@@ -86,6 +86,7 @@ struct ListState {
     bool loading = false;
     bool needs_signin = false;
     bool popular = false;  // signed-out home: popular near you, not personal picks
+    bool expired = false;  // signed in, but YouTube no longer accepts the cookies
     std::string error;
     int selected = 0;
 };
@@ -170,6 +171,7 @@ void load_list(int list, const std::string& feed_or_query) {
     l.loading = true;
     l.error.clear();
     l.needs_signin = false;
+    l.expired = false;
     net::YouTube::Json req;
     if (list == kSearch) {
         req = {{"cmd", "search"}, {"q", feed_or_query}, {"limit", 25}};
@@ -186,6 +188,8 @@ void load_list(int list, const std::string& feed_or_query) {
             l.items = net::parse_videos(reply);
             l.needs_signin = reply.value("needs_signin", false);
             l.popular = reply.value("popular", false);
+            l.expired = reply.value("expired", false);
+            if (l.expired) S().expired = true;  // the Account tab says so too
             l.selected = 0;
             std::vector<std::string> ids;
             for (const auto& v : l.items) ids.push_back(v.id);
@@ -241,7 +245,10 @@ std::vector<MenuAction> menu_actions() {
         out.push_back(MenuAction::Engine);
         return out;
     }
-    if (yt.signed_in()) {
+    if (yt.signed_in() && S().expired) {
+        // History, Watch later and Liked need a working sign-in too.
+        out = {MenuAction::SignIn, MenuAction::SignOut};
+    } else if (yt.signed_in()) {
         out = {MenuAction::Feed0, MenuAction::Feed1, MenuAction::Feed2, MenuAction::SignOut};
     } else {
         out = {MenuAction::SignIn};
@@ -284,8 +291,11 @@ BrowseScreen::BrowseScreen(viewmodel::BaseViewModel& view_model, app::AssetManag
         } else if (name == "ready") {
             // New cookies (a sender that restarts the helper after uploading)
             // or removed ones: everything loaded under the old state is stale.
-            if (yt.signed_in() != s.last_signed_in) {
+            // An expired sign-in counts too: the helper restarts when someone
+            // sends fresh cookies to the device.
+            if (yt.signed_in() != s.last_signed_in || s.expired) {
                 s.last_signed_in = yt.signed_in();
+                s.expired = false;
                 s.account_loaded = false;
                 s.name.clear();
                 s.handle.clear();
@@ -307,6 +317,7 @@ BrowseScreen::BrowseScreen(viewmodel::BaseViewModel& view_model, app::AssetManag
             self->refresh();
         } else if (name == "signed_in") {
             s.signin = false;
+            s.expired = false;
             yt.set_signed_in(true);
             s.last_signed_in = true;
             s.account_loaded = false;
@@ -565,6 +576,11 @@ void BrowseScreen::rebuild_body() {
                       "Search for videos and watch right away without signing in. Press S to search.");
         return;
     }
+    if (l.expired && l.items.empty()) {
+        build_message(view::ICON_USER_CIRCLE, "Sign-in expired",
+                      "YouTube stopped accepting this sign-in. Sign in again on the Account tab (3).");
+        return;
+    }
     if (l.needs_signin) {
         build_message(view::ICON_USER_CIRCLE, "Your subscriptions",
                       "Sign in on the Account tab (3) to see them. S searches without signing in.");
@@ -594,10 +610,11 @@ void BrowseScreen::build_list(int list) {
 
     auto& yt = net::YouTube::instance();
     int y = 0;
-    if (list == kHome && l.popular && !yt.signed_in()) {
+    if (list == kHome && l.popular && (!yt.signed_in() || l.expired)) {
         // Users took the old "sign in" screen to mean sign-in was required.
-        auto* note = make_label(scroller, f_small_, kText,
-                                "Search for videos and watch right away without signing in");
+        auto* note = make_label(scroller, f_small_, l.expired ? kRed : kText,
+                                l.expired ? "Sign-in expired: sign in again on the Account tab (3)"
+                                          : "Search for videos and watch right away without signing in");
         lv_obj_set_pos(note, 8, 2);
         lv_obj_set_width(note, kW - 16);
         lv_label_set_long_mode(note, LV_LABEL_LONG_DOT);
@@ -755,7 +772,7 @@ void BrowseScreen::build_account() {
             }
             case MenuAction::SignIn:
                 icon = view::ICON_USER_CIRCLE;
-                label = "Sign in with your phone or computer";
+                label = s.expired ? "Sign in again with your phone or computer" : "Sign in with your phone or computer";
                 color = kLink;
                 break;
             case MenuAction::SignOut:

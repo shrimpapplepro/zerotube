@@ -85,6 +85,16 @@ def signed_in():
     return bool(re.search(r"youtube\.com\t.*\t(SAPISID|__Secure-3PAPISID)\t", text))
 
 
+# Set when YouTube says the saved cookies are no longer valid (it rotates a
+# session's cookies while a browser keeps using it, which kills an exported
+# copy). Cleared when new cookies arrive.
+_cookies_rejected = False
+
+
+def is_rejection(text):
+    return "no longer valid" in text or "Login details are needed" in text or "Sign in to confirm" in text
+
+
 class Quiet:
     def debug(self, msg):
         pass
@@ -93,6 +103,9 @@ class Quiet:
         pass
 
     def warning(self, msg):
+        global _cookies_rejected
+        if "cookies are no longer valid" in msg:
+            _cookies_rejected = True
         log("warn:", msg[:300])
 
     def error(self, msg):
@@ -177,7 +190,23 @@ def cmd_feed(req):
         # Signed out, :ytrec is always empty: show what is popular nearby.
         items = popular_nearby(limit)
         return {"items": items, "popular": True, "needs_signin": not items}
-    items = flat_list(url, limit)
+    global _cookies_rejected
+    try:
+        items = flat_list(url, limit)
+    except Exception as exc:
+        if not (_cookies_rejected or is_rejection(str(exc))):
+            raise
+        _cookies_rejected = True
+        items = None
+    # An empty home feed is also what a signed-in account with watch history
+    # off gets, so ask whether the sign-in still works before calling it expired.
+    if name == "home" and not items and not _cookies_rejected and not sign_in_works():
+        _cookies_rejected = True
+    if items is None or (_cookies_rejected and not items):
+        # The saved sign-in no longer works: say so, rather than yt-dlp's error.
+        if name == "home":
+            return {"items": popular_nearby(limit), "popular": True, "expired": True}
+        return {"items": [], "expired": True}
     if name == "home" and not items:
         # Signed in with watch history off (or no history yet) is empty too.
         return {"items": popular_nearby(limit), "popular": True}
@@ -593,18 +622,51 @@ def text_of(node):
     return "".join(r.get("text", "") for r in node.get("runs") or [])
 
 
+def account_header():
+    """YouTube's account menu header for the saved cookies ({} when they do
+    not sign anyone in)."""
+    with ydl() as y:
+        ie = y.get_info_extractor("YoutubeTab")
+        ytcfg = ie._download_ytcfg("web", None) or {}
+        data = ie._extract_response(
+            item_id="account", query={}, ep="account/account_menu", ytcfg=ytcfg,
+            headers=ie.generate_api_headers(ytcfg=ytcfg), fatal=False)
+    return find_key(data, "activeAccountHeaderRenderer") or {}
+
+
+_sign_in_check = (None, True)  # (cookie file mtime, works)
+
+
+def sign_in_works():
+    """Whether YouTube still accepts the saved cookies; asked once per cookie
+    file. A network error counts as yes: no claim of expiry on a bad link."""
+    global _sign_in_check
+    try:
+        mtime = os.path.getmtime(COOKIES)
+    except OSError:
+        return False
+    if _sign_in_check[0] == mtime:
+        return _sign_in_check[1]
+    try:
+        works = bool(text_of(account_header().get("accountName")))
+    except Exception as exc:
+        log("sign-in check", exc)
+        return True
+    # yt-dlp writes the cookie file back after a request: key on the new mtime.
+    try:
+        mtime = os.path.getmtime(COOKIES)
+    except OSError:
+        pass
+    _sign_in_check = (mtime, works)
+    return works
+
+
 def cmd_account(req):
     out = {"signed_in": signed_in(), "engine": YTDLP_VERSION}
     if not out["signed_in"]:
         return out
     try:
-        with ydl() as y:
-            ie = y.get_info_extractor("YoutubeTab")
-            ytcfg = ie._download_ytcfg("web", None) or {}
-            data = ie._extract_response(
-                item_id="account", query={}, ep="account/account_menu", ytcfg=ytcfg,
-                headers=ie.generate_api_headers(ytcfg=ytcfg), fatal=False)
-        head = find_key(data, "activeAccountHeaderRenderer") or {}
+        head = account_header()
         out["name"] = text_of(head.get("accountName"))
         out["handle"] = text_of(head.get("channelHandle"))
         thumbs = (head.get("accountPhoto") or {}).get("thumbnails") or []
@@ -620,7 +682,7 @@ def cmd_account(req):
             with open(path, "wb") as f:
                 f.write(data)
             out["avatar"] = path
-        if not out["name"]:
+        if not out["name"] or _cookies_rejected:
             out["expired"] = True  # cookies there, but YouTube no longer accepts them
     except Exception as exc:
         log("account", exc)
@@ -649,11 +711,14 @@ button{background:#f1f1f1;color:#0f0f0f;border:0;border-radius:18px;padding:10px
 <h1>Sign in ZeroTube on your CardputerZero</h1>
 <ol><li>In a <b>private window</b> on your computer, sign in to youtube.com.</li>
 <li>Export the cookies for youtube.com in <b>Netscape cookies.txt</b> format (for example with the
-"Get cookies.txt LOCALLY" extension), then close the private window so YouTube does not rotate them.</li>
-<li>Choose the file or paste its text below.</li></ol>
+"Get cookies.txt LOCALLY" extension).<br>Or, in Safari: <b>Develop &rsaquo; Show Web Inspector &rsaquo;
+Network</b>, reload, then right-click the first <b>www.youtube.com</b> request &rsaquo; <b>Copy as cURL</b>.
+Its <b>Cookies</b> tab works too: click a row, press &#8984;A then &#8984;C.</li>
+<li>Choose the file or paste the text below, then <b>close the private window</b>: a session
+nobody keeps using is one YouTube does not rotate, so the sign-in lasts.</li></ol>
 <form method="post" enctype="multipart/form-data">
 <input type="file" name="file" accept=".txt,text/plain"><br><br>
-<textarea name="text" placeholder="# Netscape HTTP Cookie File ..."></textarea><br>
+<textarea name="text" placeholder="# Netscape HTTP Cookie File ...  or  Cookie: ..."></textarea><br>
 <button>Send to device</button></form>{note}</body></html>"""
 
 
@@ -672,8 +737,59 @@ def parse_multipart(body, ctype):
     return fields
 
 
+def header_to_netscape(text):
+    """A request's Cookie header ("Cookie: a=1; b=2", or just "a=1; b=2", as
+    Safari's Web Inspector shows it) as Netscape lines for .youtube.com. A
+    header carries no expiry: give them a year; YouTube decides anyway."""
+    text = text.strip()
+    if text.lower().startswith("cookie:"):
+        text = text[7:]
+    expiry = str(int(time.time()) + 365 * 86400)
+    lines = []
+    for part in text.replace("\n", ";").split(";"):
+        name, eq, value = part.strip().partition("=")
+        if not eq or not name or any(c in name for c in " \t,"):
+            continue
+        prefix = "#HttpOnly_" if name in ("SID", "HSID", "SSID", "__Secure-1PSID", "__Secure-3PSID") else ""
+        lines.append("\t".join([prefix + ".youtube.com", "TRUE", "/", "TRUE", expiry, name, value.strip()]))
+    return "\n".join(lines)
+
+
+def table_to_netscape(text):
+    """Rows copied from a browser's cookie table (Safari Web Inspector's
+    Cookies / Storage tabs): name, value, then optionally domain and path,
+    tab-separated. A header row ("Name  Value ...") is skipped."""
+    expiry = str(int(time.time()) + 365 * 86400)
+    lines = []
+    for row in text.splitlines():
+        f = [c.strip() for c in row.split("\t")]
+        if len(f) < 2 or not f[0] or " " in f[0] or f[0].lower() == "name":
+            continue
+        domain = f[2] if len(f) > 2 and "." in f[2] and " " not in f[2] else ".youtube.com"
+        if not domain.startswith("."):
+            domain = "." + domain
+        path = f[3] if len(f) > 3 and f[3].startswith("/") else "/"
+        lines.append("\t".join([domain, "TRUE", path, "TRUE", expiry, f[0], f[1]]))
+    return "\n".join(lines)
+
+
+def is_netscape(text):
+    return any(len(l.split("\t")) == 7 for l in text.splitlines() if l and not l.startswith("# "))
+
+
 def clean_cookies(text):
-    """Keeps only the YouTube/Google lines of a Netscape cookie file."""
+    """Keeps only the YouTube/Google lines of a Netscape cookie file. Also
+    takes, converted: a Cookie header ("Cookie: a=1; b=2"), a copied curl
+    command (its -H 'Cookie: ...' or -b '...'), or cookie-table rows."""
+    text = text.strip()
+    if text.startswith("curl ") or "\ncurl " in text:
+        m = (re.search(r"""-H\s+(['"])[Cc]ookie:\s*(.*?)\1""", text, re.S)
+             or re.search(r"""(?:-b|--cookie)\s+(['"])(.*?)\1""", text, re.S))
+        text = header_to_netscape(m.group(2)) if m else ""
+    elif "\t" in text and not is_netscape(text):
+        text = table_to_netscape(text)
+    elif "\t" not in text and "=" in text:
+        text = header_to_netscape(text)
     lines = ["# Netscape HTTP Cookie File"]
     for line in text.splitlines():
         line = line.strip("\r")
@@ -731,6 +847,8 @@ class SigninHandler(http.server.BaseHTTPRequestHandler):
         with os.fdopen(fd, "w") as f:
             f.write(text)
         os.replace(tmp, COOKIES)
+        global _cookies_rejected
+        _cookies_rejected = False
         log("signin page: saved %d cookie lines" % (text.count("\n") - 1))
         self.page('<p class="ok">Signed in. You can close this page.</p>')
         send({"ev": "signed_in"})
