@@ -700,28 +700,69 @@ def cmd_signout(req):
 
 # ---- sign-in page ------------------------------------------------------------
 
+# The sign-in page is also the tutorial: people read it on the computer they
+# copy the cookies from. The visitor's own browser's steps open by default
+# ({open_safari} etc., from the User-Agent; no JavaScript).
 SIGNIN_PAGE = """<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ZeroTube sign-in</title><style>
-body{font:16px system-ui,sans-serif;background:#0f0f0f;color:#f1f1f1;margin:0;padding:20px;max-width:560px}
-h1{font-size:20px}b{color:#fff}ol{padding-left:20px;color:#aaa}li{margin:6px 0}
-textarea{width:100%;height:140px;background:#121212;color:#f1f1f1;border:1px solid #303030;border-radius:8px;font:12px monospace}
-button{background:#f1f1f1;color:#0f0f0f;border:0;border-radius:18px;padding:10px 18px;font-weight:600;margin-top:10px}
-.ok{color:#3ea6ff}.err{color:#ff4e45}</style></head><body>
-<h1>Sign in ZeroTube on your CardputerZero</h1>
-<ol><li>In a <b>private window</b> on your computer, sign in to youtube.com.</li>
-<li>Export the cookies for youtube.com in <b>Netscape cookies.txt</b> format (for example with the
-"Get cookies.txt LOCALLY" extension).<br>Or, in Safari: <b>Develop &rsaquo; Show Web Inspector &rsaquo;
-Network</b>, reload, then right-click the first <b>www.youtube.com</b> request &rsaquo; <b>Copy as cURL</b>.
-Its <b>Cookies</b> tab works too: click a row, press &#8984;A then &#8984;C.</li>
-<li>Choose the file or paste the text below, then <b>close the private window</b>: a session
-nobody keeps using is one YouTube does not rotate, so the sign-in lasts.</li></ol>
+body{font:16px/1.45 system-ui,sans-serif;background:#0f0f0f;color:#f1f1f1;margin:0;padding:20px;max-width:640px}
+h1{font-size:22px;margin:0 0 6px}h2{font-size:17px;margin:26px 0 8px}b{color:#fff}
+p,li{color:#c8c8c8}ol,ul{padding-left:22px}li{margin:5px 0}
+.lead{color:#aaa;margin-top:0}.step{color:#ff4e45;margin-right:6px}
+details{background:#181818;border:1px solid #2a2a2a;border-radius:10px;margin:8px 0;padding:4px 14px}
+summary{cursor:pointer;font-weight:600;padding:8px 0;color:#f1f1f1}
+kbd{background:#272727;border-radius:4px;padding:0 5px;font:13px ui-monospace,monospace;color:#f1f1f1}
+textarea{width:100%;height:120px;box-sizing:border-box;background:#121212;color:#f1f1f1;border:1px solid #303030;border-radius:8px;font:12px ui-monospace,monospace;padding:8px}
+button{background:#f1f1f1;color:#0f0f0f;border:0;border-radius:18px;padding:10px 20px;font-weight:600;margin-top:10px;font-size:15px}
+.ok,.err{border-radius:10px;padding:10px 14px;font-weight:600}.ok{background:#0d2a17;color:#57d68d}.err{background:#2d1111;color:#ff7b72}
+.note{color:#8a8a8a;font-size:14px}a{color:#3ea6ff}</style></head><body>
+<h1>Sign in ZeroTube</h1>
+<p class="lead">ZeroTube borrows the YouTube sign-in from a browser on this computer. Do it in a
+<b>private window</b> and close that window afterwards: then nothing else uses the session, YouTube
+never rotates it, and the sign-in keeps working for months.</p>
+{note}
+<h2><span class="step">1</span>Sign in, in a private window</h2>
+<p>Keep this page open. Open a <b>private window</b>, go to <b>youtube.com</b> and sign in:</p>
+<ul><li>Safari: <kbd>&#8679;&#8984;N</kbd></li>
+<li>Chrome, Edge, Brave: <kbd>&#8679;&#8984;N</kbd> or <kbd>Ctrl+Shift+N</kbd></li>
+<li>Firefox: <kbd>&#8679;&#8984;P</kbd> or <kbd>Ctrl+Shift+P</kbd></li></ul>
+
+<h2><span class="step">2</span>Copy its cookies</h2>
+<details{open_safari}><summary>Safari (Mac)</summary><ol>
+<li>Once: <b>Safari &rsaquo; Settings &rsaquo; Advanced</b>, tick <b>Show features for web developers</b>.</li>
+<li>In the private window: <b>Develop &rsaquo; Show Web Inspector</b> (<kbd>&#8997;&#8984;I</kbd>), then the <b>Network</b> tab.</li>
+<li>Reload the page (<kbd>&#8984;R</kbd>).</li>
+<li>Find the row whose <b>Type</b> is <b>document</b> and <b>Domain</b> is <b>www.youtube.com</b>
+(on a video page it is called <b>watch</b>). Not the .css, .js, watchtime or videoplayback rows.</li>
+<li>Right-click it &rsaquo; <b>Copy as cURL</b>.</li></ol>
+<p class="note">Safari shows no Cookie line under Headers. The row's <b>Cookies</b> tab works too:
+click a row in it, <kbd>&#8984;A</kbd>, <kbd>&#8984;C</kbd>.</p></details>
+<details{open_chrome}><summary>Chrome, Edge, Brave</summary><ol>
+<li>Install the <b>Get cookies.txt LOCALLY</b> extension. On the extensions page, open its
+<b>Details</b> and turn on <b>Allow in Incognito</b> (Edge: <b>Allow in InPrivate</b>).</li>
+<li>In the private window, click the extension &rsaquo; <b>Export</b>. It saves a .txt file.</li></ol>
+<p class="note">No extension: <kbd>F12</kbd> &rsaquo; <b>Network</b>, reload, right-click the first
+<b>www.youtube.com</b> row of type <b>document</b> &rsaquo; <b>Copy &rsaquo; Copy as cURL (bash)</b>.</p></details>
+<details{open_firefox}><summary>Firefox</summary><ol>
+<li>In the private window: <kbd>F12</kbd> (<kbd>&#8997;&#8984;I</kbd> on a Mac) &rsaquo; <b>Network</b>, and reload.</li>
+<li>Right-click the first <b>www.youtube.com</b> row of type <b>html</b> &rsaquo;
+<b>Copy Value &rsaquo; Copy as cURL</b>.</li></ol></details>
+
+<h2><span class="step">3</span>Send them to the device</h2>
 <form method="post" enctype="multipart/form-data">
-<input type="file" name="file" accept=".txt,text/plain"><br><br>
-<textarea name="text" placeholder="# Netscape HTTP Cookie File ...  or  Cookie: ..."></textarea><br>
-<button>Send to device</button></form>{note}
-<p style="color:#aaa;font-size:14px">Step-by-step help for Safari, Chrome and Firefox:
-<a style="color:#3ea6ff" href="https://github.com/shrimpapplepro/zerotube/blob/main/docs/sign-in.md">the sign-in guide</a>.</p>
+<textarea name="text" placeholder="Paste here: the cURL command, the cookies, or a cookies.txt file's text"></textarea><br>
+<p class="note">or choose the cookies.txt file: <input type="file" name="file" accept=".txt,text/plain"></p>
+<button>Send to device</button></form>
+
+<h2><span class="step">4</span>Close the private window</h2>
+<p><b>Close</b> it (<kbd>&#8984;W</kbd> / <kbd>Ctrl+W</kbd>), but <b>don't sign out</b> in it: signing out
+ends the session for ZeroTube too. If ZeroTube ever says <i>Sign-in expired</i>, do these steps again.</p>
+
+<p class="note">Treat cookies like a password. They go only from this computer to your CardputerZero,
+which keeps just the YouTube and Google ones; <b>Sign out</b> on its Account tab deletes them. This page
+closes after one successful upload. More help:
+<a href="https://github.com/shrimpapplepro/zerotube/blob/main/docs/sign-in.md">the sign-in guide</a>.</p>
 </body></html>"""
 
 
@@ -819,7 +860,16 @@ class SigninHandler(http.server.BaseHTTPRequestHandler):
         pass
 
     def page(self, note, status=200):
-        body = SIGNIN_PAGE.replace("{note}", note).encode()
+        # Open the steps for the visitor's browser (Edge and Brave say Chrome;
+        # Chrome says Safari too).
+        ua = self.headers.get("User-Agent") or ""
+        browser = ("firefox" if "Firefox/" in ua else
+                   "chrome" if ("Chrome/" in ua or "Edg/" in ua or "CriOS/" in ua) else
+                   "safari" if "Safari/" in ua else "")
+        body = SIGNIN_PAGE.replace("{note}", note)
+        for name in ("safari", "chrome", "firefox"):
+            body = body.replace("{open_%s}" % name, " open" if name == browser else "")
+        body = body.encode()
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))

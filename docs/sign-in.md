@@ -54,7 +54,10 @@ you keep using every day, so it expires again quickly.
 3. The screen shows a QR code and one or two addresses, such as `http://192.168.1.20:8791/`.
    The first is on your home network; a `100.x.x.x` address is the device's Tailscale address.
 
-Leave this screen open. The sign-in page only runs while it is showing. **Esc** closes it,
+Open that address on your computer: the page itself walks you through Steps 2 to 4, with your
+browser's instructions already expanded. This guide has the same steps with more detail.
+
+Leave the device's screen open. The sign-in page only runs while it is showing. **Esc** closes it,
 and it also closes by itself after a successful upload.
 
 Your computer must be on the **same network** as the CardputerZero, or both must be on the
