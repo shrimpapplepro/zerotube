@@ -719,7 +719,10 @@ nobody keeps using is one YouTube does not rotate, so the sign-in lasts.</li></o
 <form method="post" enctype="multipart/form-data">
 <input type="file" name="file" accept=".txt,text/plain"><br><br>
 <textarea name="text" placeholder="# Netscape HTTP Cookie File ...  or  Cookie: ..."></textarea><br>
-<button>Send to device</button></form>{note}</body></html>"""
+<button>Send to device</button></form>{note}
+<p style="color:#aaa;font-size:14px">Step-by-step help for Safari, Chrome and Firefox:
+<a style="color:#3ea6ff" href="https://github.com/shrimpapplepro/zerotube/blob/main/docs/sign-in.md">the sign-in guide</a>.</p>
+</body></html>"""
 
 
 def parse_multipart(body, ctype):

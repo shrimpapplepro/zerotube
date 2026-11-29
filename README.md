@@ -31,11 +31,14 @@ Hold `Esc` to leave the app, as everywhere on the CardputerZero.
 ## Signing in
 
 For you, Subs and the Account lists need your YouTube account; search and playback do not.
-Account > *Sign in* shows a QR code and an address such as `http://192.168.1.20:8791/`. Open it
-on a phone or computer on the same network (or over Tailscale) and send a `cookies.txt` exported
-from youtube.com (Netscape format, for example with the "Get cookies.txt LOCALLY" extension).
-Export it from a private window and close that window afterwards, or YouTube rotates the
-cookies and the sign-in stops working. The page is only up while the QR code is on screen.
+Account > *Sign in* shows a QR code and an address such as `http://192.168.1.20:8791/`. You
+sign in to youtube.com in a **private browser window** on your computer, copy its cookies
+(Safari: Web Inspector > Network > right-click the page's request > *Copy as cURL*; Chrome:
+the "Get cookies.txt LOCALLY" extension), paste them on that page, then close the private
+window so YouTube never rotates that session and the sign-in lasts.
+
+**Step-by-step guide for Safari, Chrome, Edge, Brave and Firefox, and what to do when the
+sign-in expires: [docs/sign-in.md](docs/sign-in.md).**
 
 The cookies are kept in `~/.config/zerotube/cookies.txt` (mode 0600, YouTube and Google lines
 only). *Sign out* deletes the file.
