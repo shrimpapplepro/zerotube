@@ -27,6 +27,9 @@ using WakeHandler = void (*)(void* user_data);
 void add_wake_handler(WakeHandler handler, void* user_data);
 void remove_wake_handler(void* user_data);
 void attach_key_router(lv_indev_t* indev);
+// Called on the Esc key's press (true) and release (false), device only.
+using EscListener = void (*)(bool down);
+void set_esc_listener(EscListener listener);
 
 // Text entry claims the letter keys. While this is on, F/Z/X/C stay letters;
 // while it is off they steer as arrows (see the CP0 key spec). Installing a

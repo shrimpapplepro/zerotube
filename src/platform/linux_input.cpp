@@ -37,6 +37,7 @@ void* modal_key_user_data = nullptr;
 // Device-side Shift state. The desktop virtual keypad does its own modifier
 // decoding, so this is only meaningful for the evdev path.
 bool shift_held = false;
+EscListener esc_listener = nullptr;
 #endif
 uint32_t last_key = 0;
 bool last_key_pressed = false;
@@ -339,6 +340,9 @@ void evdev_read_cb(lv_indev_t* indev, lv_indev_data_t* data) {
         // and Sym layers are selected inside the driver, but Shift is not. So
         // capitals are ours to apply. Tracked here and swallowed, never
         // dispatched as a key of its own.
+        if (input.code == KEY_ESC && input.value != 2 && esc_listener) {
+            esc_listener(input.value != 0);
+        }
         if (input.code == KEY_LEFTSHIFT || input.code == KEY_RIGHTSHIFT) {
             if (input.value != 2) {
                 shift_held = input.value != 0;
@@ -606,6 +610,10 @@ namespace platform {
 
 void inject_key(uint32_t key) {
     dispatch_key(key);
+}
+
+void set_esc_listener(EscListener listener) {
+    esc_listener = listener;
 }
 
 } // namespace platform

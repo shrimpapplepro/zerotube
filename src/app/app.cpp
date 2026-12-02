@@ -10,6 +10,7 @@
 #include "asset_manager.h"
 #include "logger.h"
 #include "linux_input.h"
+#include "esc_exit_hint.h"
 #include "screen_manager.h"
 #include "base_viewmodel.h"
 #include "theme.h"
@@ -400,6 +401,10 @@ int Application::run() {
     start_script(&running);
 #endif
     install_stop_signals();
+#if !USE_DESKTOP
+    view::widgets::esc_exit_hint::init(view_model.dark_mode_subject());
+    platform::set_esc_listener(view::widgets::esc_exit_hint::key);
+#endif
     LOG_INFO("LVGL app started at {}x{}", lv_display_get_horizontal_resolution(display),
              lv_display_get_vertical_resolution(display));
     while (running && !g_stop_signal
