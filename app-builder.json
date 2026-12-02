@@ -1,6 +1,6 @@
 {
   "package_name": "zerotube",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "app_name": "ZeroTube",
   "bin_name": "zerotube",
   "description": "ZeroTube - a small YouTube player for the CardputerZero (unofficial)",
