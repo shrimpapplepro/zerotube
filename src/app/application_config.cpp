@@ -12,6 +12,10 @@
 #include <fstream>
 #include <vector>
 
+#include <cstdio>
+#include <fcntl.h>
+#include <unistd.h>
+
 namespace app {
 namespace {
 
@@ -163,16 +167,33 @@ bool save_application_config(const std::string& path,
         updated.push_back(dark_mode_line);
     }
 
-    std::ofstream output(path, std::ios::trunc);
-    if (!output) {
-        error = "could not open file for writing";
-        return false;
+    // Write a temp file, fsync it, then rename it over the config: a power
+    // cut mid-save leaves the old file or the new one, never a half-written one.
+    const std::string temp_path = path + ".tmp";
+    {
+        std::ofstream output(temp_path, std::ios::trunc);
+        if (!output) {
+            error = "could not open file for writing";
+            return false;
+        }
+        for (const auto& updated_line : updated) {
+            output << updated_line << '\n';
+        }
+        output.flush();
+        if (!output) {
+            error = "failed while writing file";
+            std::remove(temp_path.c_str());
+            return false;
+        }
     }
-    for (const auto& updated_line : updated) {
-        output << updated_line << '\n';
+    const int fd = ::open(temp_path.c_str(), O_RDONLY);
+    if (fd >= 0) {
+        ::fsync(fd);
+        ::close(fd);
     }
-    if (!output) {
-        error = "failed while writing file";
+    if (std::rename(temp_path.c_str(), path.c_str()) != 0) {
+        error = "could not replace the config file";
+        std::remove(temp_path.c_str());
         return false;
     }
 
