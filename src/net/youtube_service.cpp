@@ -11,6 +11,7 @@
 #include "thumb_decoder.h"
 
 #include <atomic>
+#include <cctype>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -128,18 +129,44 @@ void fill_dsc(Thumb& t, int w, int h) {
 
 }  // namespace
 
+Video parse_video(const nlohmann::json& j) {
+    Video v;
+    if (!j.is_object()) return v;
+    v.id = j.value("id", "");
+    v.title = j.value("title", "");
+    v.channel = j.value("channel", "");
+    v.duration = j.value("duration", 0);
+    v.views = j.value("views", 0LL);
+    v.live = j.value("live", false);
+    v.path = j.value("path", "");
+    v.state = j.value("state", "");
+    v.error = j.value("error", "");
+    v.pct = j.value("pct", 0);
+    v.height = j.value("height", 0);
+    v.size = j.value("size", 0LL);
+    return v;
+}
+
+bool looks_offline(const std::string& error) {
+    std::string e;
+    for (char c : error) e.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    static const char* const kSigns[] = {
+        "no connection", "timed out", "timeout", "network", "resolve", "connection", "unreachable", "no route",
+        "urlopen", "temporary failure", "getaddrinfo", "errno", "ssl", "http error 5",
+        "unable to download", "helper stopped", "name or service",
+    };
+    for (const char* sign : kSigns) {
+        if (e.find(sign) != std::string::npos) return true;
+    }
+    return false;
+}
+
 std::vector<Video> parse_videos(const nlohmann::json& reply) {
     std::vector<Video> out;
     const auto it = reply.find("items");
     if (it == reply.end() || !it->is_array()) return out;
     for (const auto& j : *it) {
-        Video v;
-        v.id = j.value("id", "");
-        v.title = j.value("title", "");
-        v.channel = j.value("channel", "");
-        v.duration = j.value("duration", 0);
-        v.views = j.value("views", 0LL);
-        v.live = j.value("live", false);
+        Video v = parse_video(j);
         if (!v.id.empty()) out.push_back(std::move(v));
     }
     return out;

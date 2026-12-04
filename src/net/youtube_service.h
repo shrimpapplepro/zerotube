@@ -24,7 +24,20 @@ struct Video {
     int duration = 0;  // seconds, 0 unknown
     long long views = 0;
     bool live = false;
+    // Downloads only.
+    std::string path;      // the file, once done
+    std::string state;     // queued, downloading, saving, done, failed, stopped
+    std::string error;
+    int pct = 0;
+    int height = 0;        // quality picked, 0 = whatever YouTube had
+    long long size = 0;    // bytes (expected, while downloading)
 };
+
+Video parse_video(const nlohmann::json& j);
+
+// Whether an error reads like a missing or bad connection (as opposed to a
+// private video, say): then the UI points at the downloads, which play offline.
+bool looks_offline(const std::string& error);
 
 std::vector<Video> parse_videos(const nlohmann::json& reply);
 

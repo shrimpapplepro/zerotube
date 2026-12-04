@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 
 namespace screen {
 
@@ -28,6 +29,14 @@ constexpr uint32_t kRed = 0xff0033;
 constexpr uint32_t kOsdMs = 3000;
 constexpr int kTrackX = 10;
 constexpr int kTrackW = kW - 20;
+constexpr uint32_t kStallMs = 8000;
+constexpr const char* kSlowHint = "Slow connection. Downloaded videos play offline: Account (3) > Downloads";
+
+// Appended to an error when it smells like the network.
+std::string offline_hint(const std::string& error, bool always = false) {
+    if (!always && !net::looks_offline(error)) return "";
+    return "\nBad connection? Downloads play offline: Account > Downloads";
+}
 
 // Frames in the panel's own format: the CP0 renders RGB565, so a frame blits
 // as a copy instead of being converted from 32-bit on every draw.
@@ -194,6 +203,21 @@ void PlayerScreen::set_status(const char* title, const char* detail, bool spinne
 
 void PlayerScreen::resolve() {
     const auto& req = view_model().play_request();
+    stall_since_ = lv_tick_get();
+    if (!req.local_path.empty()) {
+        // A download: straight from the file, no helper, no network.
+        std::error_code ec;
+        if (!std::filesystem::exists(req.local_path, ec)) {
+            error_ = "The file is gone";
+            set_status("Can't play this download", "It was deleted or moved.\nEsc back", false);
+            return;
+        }
+        resolved_ = true;
+        player_.set_volume(volume_);
+        player_.open(req.local_path, kW, kH, kFrameFormat, "", last_position_);
+        player_.set_volume(volume_);
+        return;
+    }
     resolving_ = true;
     error_.clear();
     set_status("Loading", "", true);
@@ -202,7 +226,8 @@ void PlayerScreen::resolve() {
             resolving_ = false;
             if (!reply.value("ok", false)) {
                 error_ = reply.value("error", "Cannot play this video");
-                set_status("Can't play this video", (error_ + "\nR to retry   Esc back").c_str(), false);
+                set_status("Can't play this video", (error_ + "\nR to retry   Esc back" + offline_hint(error_)).c_str(),
+                           false);
                 return;
             }
             resolved_ = true;
@@ -249,16 +274,31 @@ void PlayerScreen::tick() {
         }
     }
 
+    // Waiting on the network: loading, seeking, or playing with the clock
+    // stopped. Past kStallMs, say the downloads play offline.
+    const uint32_t now_ms = lv_tick_get();
+    const bool streaming = view_model().play_request().local_path.empty();
+    const bool waiting = streaming && (resolving_ || st.state == State::Opening || st.seeking ||
+                                       (st.state == State::Playing && st.position == stall_position_));
+    if (!waiting) stall_since_ = now_ms;
+    stall_position_ = st.position;
+    const bool stalled = waiting && now_ms - stall_since_ > kStallMs;
+
     // Status line in the middle.
     if (!error_.empty()) {
         // shown by resolve()
     } else if (resolving_ || st.state == State::Opening || (resolved_ && st.state == State::Idle)) {
-        set_status("Loading", "", true);
+        set_status("Loading", stalled ? kSlowHint : "", true);
     } else if (st.state == State::Error) {
         error_ = st.error;
-        set_status("Playback stopped", (st.error + "\nR to retry   Esc back").c_str(), false);
+        const bool local = !view_model().play_request().local_path.empty();
+        set_status("Playback stopped",
+                   (st.error + "\nR to retry   Esc back" + (local ? std::string() : offline_hint(st.error, true))).c_str(),
+                   false);
     } else if (st.seeking && lv_obj_has_flag(video_, LV_OBJ_FLAG_HIDDEN)) {
-        set_status("", "", true);
+        set_status("", stalled ? kSlowHint : "", true);
+    } else if (stalled && st.state == State::Playing) {
+        set_status("Buffering", kSlowHint, true);
     } else {
         set_status(nullptr, nullptr, false);
     }

@@ -44,6 +44,8 @@ private:
     std::string video_url_, audio_url_;
     int volume_ = 100;
     double last_position_ = 0;
+    uint32_t stall_since_ = 0;     // when the picture last moved (or loading began)
+    double stall_position_ = -1;
 
     std::vector<std::uint8_t> frame_pixels_;
     lv_image_dsc_t frame_dsc_{};

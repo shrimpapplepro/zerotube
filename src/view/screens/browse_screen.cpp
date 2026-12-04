@@ -20,6 +20,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <filesystem>
 
 namespace screen {
 
@@ -40,6 +43,8 @@ constexpr uint32_t kPlaceholder = 0x222222;
 constexpr uint32_t kSearchBg = 0x121212;
 constexpr uint32_t kSearchBorder = 0x303030;
 constexpr uint32_t kLink = 0x3ea6ff;
+// The key hint line: near-white, so it reads on the LCD (was 0xaaaaaa).
+constexpr uint32_t kHintText = 0xe6e6e6;
 
 void style_selectable(lv_obj_t* row) {
     lv_obj_set_style_bg_color(row, lv_color_hex(kSelected), 0);
@@ -63,8 +68,10 @@ constexpr int kRowH = 42;
 constexpr int kNoteH = 30;  // "no sign-in needed" note above the signed-out home list
 constexpr int kThumbW = 64;
 constexpr int kThumbH = 36;
+constexpr int kCardH = 36;     // Account: profile card, then up to 5 menu rows
+constexpr int kMenuRowH = 18;
 
-enum List { kHome = 0, kSubs = 1, kAccountList = 2, kSearch = 3, kListCount = 4 };
+enum List { kHome = 0, kSubs = 1, kAccountList = 2, kSearch = 3, kDownloads = 4, kListCount = 5 };
 
 struct AccountFeed {
     const char* label;
@@ -78,7 +85,7 @@ constexpr AccountFeed kAccountFeeds[] = {
 };
 constexpr int kAccountFeedCount = 3;
 
-enum class MenuAction { Feed0, Feed1, Feed2, SignIn, SignOut, Engine };
+enum class MenuAction { Feed0, Feed1, Feed2, SignIn, SignOut, Engine, Downloads };
 
 struct ListState {
     std::vector<net::Video> items;
@@ -90,6 +97,19 @@ struct ListState {
     std::string error;
     int selected = 0;
 };
+
+// The quality choice that D opens over a list.
+struct Picker {
+    bool open = false;
+    bool loading = false;
+    bool downloaded = false;  // a file for this video already exists
+    std::string error;
+    net::Video video;
+    std::vector<std::pair<int, long long>> options;  // height (0 = best there is), bytes
+    int selected = 0;
+};
+constexpr int kPickerMax = 5;
+constexpr int kScreenPlays = 240;  // what the player shows on the 320x170 panel
 
 }  // namespace
 
@@ -115,6 +135,13 @@ struct BrowseState {
     std::string engine_step;
     bool engine_failed = false;
     bool last_signed_in = false;  // what the lists were loaded under
+    lv_timer_t* hold_timer = nullptr;
+    // downloads
+    bool in_downloads = false;  // the Downloads list is open in the Account tab
+    Picker picker;
+    std::string confirm_delete;  // vid that one more X deletes
+    std::string flash;           // a short note in the hint line
+    uint32_t flash_until = 0;
 
     BrowseScreen* live = nullptr;
     // Requests made for the state (not a screen) are owned by this, which
@@ -138,6 +165,7 @@ int current_list() {
     if (s.in_search) return kSearch;
     if (s.tab == 0) return kHome;
     if (s.tab == 1) return kSubs;
+    if (s.in_downloads) return kDownloads;
     return s.account_feed >= 0 ? kAccountList : -1;
 }
 
@@ -175,6 +203,8 @@ void load_list(int list, const std::string& feed_or_query) {
     net::YouTube::Json req;
     if (list == kSearch) {
         req = {{"cmd", "search"}, {"q", feed_or_query}, {"limit", 25}};
+    } else if (list == kDownloads) {
+        req = {{"cmd", "downloads"}};
     } else {
         req = {{"cmd", "feed"}, {"feed", feed_or_query}, {"limit", 30}};
     }
@@ -190,7 +220,7 @@ void load_list(int list, const std::string& feed_or_query) {
             l.popular = reply.value("popular", false);
             l.expired = reply.value("expired", false);
             if (l.expired) S().expired = true;  // the Account tab says so too
-            l.selected = 0;
+            if (list != kDownloads) l.selected = 0;  // a refresh keeps the place in Downloads
             std::vector<std::string> ids;
             for (const auto& v : l.items) ids.push_back(v.id);
             net::YouTube::instance().prefetch_thumbnails(ids);
@@ -229,9 +259,11 @@ void load_account() {
 void ensure_loaded() {
     auto& s = S();
     auto& yt = net::YouTube::instance();
+    // Downloads need no engine and no network; the Account menu shows their count.
+    if (s.tab == 2 && !s.lists[kDownloads].loaded && !s.lists[kDownloads].loading) load_list(kDownloads, "");
     if (!yt.engine_installed()) return;
     const int list = current_list();
-    if (list >= 0 && list != kSearch) {
+    if (list >= 0 && list != kSearch && list != kDownloads) {
         auto& l = s.lists[list];
         if (!l.loaded && !l.loading) load_list(list, feed_for_list(list));
     }
@@ -240,18 +272,17 @@ void ensure_loaded() {
 
 std::vector<MenuAction> menu_actions() {
     auto& yt = net::YouTube::instance();
-    std::vector<MenuAction> out;
+    // Downloads first: it is what works when the internet does not.
+    std::vector<MenuAction> out{MenuAction::Downloads};
     if (!yt.engine_installed()) {
         out.push_back(MenuAction::Engine);
-        return out;
-    }
-    if (yt.signed_in() && S().expired) {
+    } else if (yt.signed_in() && S().expired) {
         // History, Watch later and Liked need a working sign-in too.
-        out = {MenuAction::SignIn, MenuAction::SignOut};
+        out.insert(out.end(), {MenuAction::SignIn, MenuAction::SignOut});
     } else if (yt.signed_in()) {
-        out = {MenuAction::Feed0, MenuAction::Feed1, MenuAction::Feed2, MenuAction::SignOut};
+        out.insert(out.end(), {MenuAction::Feed0, MenuAction::Feed1, MenuAction::Feed2, MenuAction::SignOut});
     } else {
-        out = {MenuAction::SignIn};
+        out.push_back(MenuAction::SignIn);
     }
     return out;
 }
@@ -269,6 +300,145 @@ lv_obj_t* make_label(lv_obj_t* parent, const lv_font_t* font, uint32_t color, co
     return l;
 }
 
+std::string format_size(long long bytes) {
+    if (bytes <= 0) return "";
+    char buf[24];
+    const double mb = static_cast<double>(bytes) / (1024.0 * 1024.0);
+    if (mb >= 1024) std::snprintf(buf, sizeof(buf), "%.1f GB", mb / 1024);
+    else if (mb >= 10) std::snprintf(buf, sizeof(buf), "%.0f MB", mb);
+    else std::snprintf(buf, sizeof(buf), "%.1f MB", std::max(mb, 0.1));
+    return buf;
+}
+
+std::string quality_name(int height) {
+    return height > 0 ? std::to_string(height) + "p" : "Best";
+}
+
+// The second line of a Downloads row, and its colour.
+std::string download_meta(const net::Video& v, uint32_t& color) {
+    color = kMuted;
+    const std::string q = quality_name(v.height);
+    const std::string size = format_size(v.size);
+    std::string out;
+    if (v.state == "downloading") {
+        color = kLink;
+        out = "Downloading " + std::to_string(v.pct) + "%  \xC2\xB7  " + q;
+        if (!size.empty()) out += "  \xC2\xB7  " + size;
+    } else if (v.state == "queued") {
+        color = kLink;
+        out = "Waiting to download  \xC2\xB7  " + q;
+    } else if (v.state == "saving") {
+        color = kLink;
+        out = "Saving  \xC2\xB7  " + q;
+    } else if (v.state == "failed") {
+        color = kRed;
+        out = "Failed: " + (v.error.empty() ? std::string("no connection?") : v.error) + "  \xC2\xB7  D retry";
+    } else if (v.state == "stopped") {
+        color = kRed;
+        out = "Stopped  \xC2\xB7  D to resume  \xC2\xB7  " + q;
+    } else {
+        out = v.channel;
+        if (v.height > 0) out += (out.empty() ? "" : "  \xC2\xB7  ") + q;
+        if (!size.empty()) out += (out.empty() ? "" : "  \xC2\xB7  ") + size;
+    }
+    return out;
+}
+
+void flash(const std::string& text) {
+    auto& s = S();
+    s.flash = text;
+    s.flash_until = lv_tick_get() + 4000;
+    if (s.live) s.live->refresh_hint();
+    lv_timer_t* t = lv_timer_create(
+        [](lv_timer_t*) {
+            if (S().live) S().live->refresh_hint();
+        },
+        4050, nullptr);
+    lv_timer_set_repeat_count(t, 1);
+}
+
+void start_download(const net::Video& v, int height) {
+    auto& s = S();
+    net::YouTube::instance().request(
+        {{"cmd", "download"}, {"vid", v.id}, {"height", height}, {"title", v.title}, {"channel", v.channel},
+         {"duration", v.duration}},
+        s.owner, [](const net::YouTube::Json& reply) {
+            if (!reply.value("ok", false)) flash("Can't download: " + reply.value("error", std::string("failed")));
+        });
+    flash("Downloading " + quality_name(height) + ": see Account (3) > Downloads");
+}
+
+void open_picker(const net::Video& v) {
+    auto& p = S().picker;
+    p = Picker{};
+    p.open = true;
+    p.video = v;
+    if (v.live) {
+        p.error = "Live streams can't be downloaded.";
+        notify();
+        return;
+    }
+    p.loading = true;
+    const std::string vid = v.id;
+    net::YouTube::instance().request({{"cmd", "dl_formats"}, {"vid", vid}}, S().owner,
+                                     [vid](const net::YouTube::Json& reply) {
+        auto& p = S().picker;
+        if (!p.open || p.video.id != vid) return;  // closed or another video meanwhile
+        p.loading = false;
+        if (!reply.value("ok", false)) {
+            p.error = reply.value("error", std::string("Couldn't check this video"));
+            notify();
+            return;
+        }
+        p.downloaded = reply.value("downloaded", false);
+        if (p.video.title.empty()) p.video.title = reply.value("title", "");
+        if (p.video.duration <= 0) p.video.duration = reply.value("duration", 0);
+        for (const auto& o : reply.value("options", net::YouTube::Json::array())) {
+            if (static_cast<int>(p.options.size()) >= kPickerMax) break;
+            p.options.emplace_back(o.value("height", 0), o.value("size", 0LL));
+        }
+        // Start on what the screen plays, or the nearest smaller.
+        p.selected = 0;
+        for (std::size_t i = 0; i < p.options.size(); ++i) {
+            if (p.options[i].first <= kScreenPlays) p.selected = static_cast<int>(i);
+        }
+        notify();
+    });
+    notify();
+}
+
+// Folds a helper "dl" event into the Downloads list. True when the row set or
+// a row's state changed (the body needs a rebuild), false for progress only.
+bool apply_download(const net::Video& v) {
+    auto& l = S().lists[kDownloads];
+    if (v.state == "done") flash("Downloaded: " + v.title);
+    else if (v.state == "failed") flash("Download failed: " + (v.error.empty() ? std::string("no connection?") : v.error));
+    for (auto& item : l.items) {
+        if (item.id != v.id) continue;
+        const bool changed = item.state != v.state;
+        item = v;
+        return changed;
+    }
+    if (!l.loaded) return false;  // fetched in full when opened
+    l.items.insert(l.items.begin(), v);
+    if (!l.items.empty() && l.selected > 0) ++l.selected;  // stay on the same row
+    return true;
+}
+
+int active_downloads(int& pct) {
+    int n = 0;
+    pct = -1;
+    for (const auto& v : S().lists[kDownloads].items) {
+        if (v.state == "downloading" || v.state == "saving") {
+            ++n;
+            pct = v.pct;
+        } else if (v.state == "queued") {
+            ++n;
+        }
+    }
+    return n;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -278,6 +448,7 @@ BrowseScreen::BrowseScreen(viewmodel::BaseViewModel& view_model, app::AssetManag
     init();
     S().live = this;
     platform::set_screen_key_handler(key_handler, this);
+    platform::set_key_hold_listener(hold_listener);
     if (S().typing) platform::set_text_input_mode(true);
     BrowseScreen* self = this;
     listener_ = net::YouTube::instance().add_listener(alive_, [self](const net::YouTube::Json& ev) {
@@ -299,7 +470,9 @@ BrowseScreen::BrowseScreen(viewmodel::BaseViewModel& view_model, app::AssetManag
                 s.account_loaded = false;
                 s.name.clear();
                 s.handle.clear();
-                for (auto& l : s.lists) l = ListState{};
+                for (int i = 0; i < kListCount; ++i) {
+                    if (i != kDownloads) s.lists[i] = ListState{};
+                }
                 s.account_feed = -1;
                 s.menu_selected = 0;
             }
@@ -308,6 +481,9 @@ BrowseScreen::BrowseScreen(viewmodel::BaseViewModel& view_model, app::AssetManag
             }
             ensure_loaded();
             self->refresh();
+        } else if (name == "dl") {
+            const net::Video v = net::parse_video(ev.value("item", net::YouTube::Json::object()));
+            if (!v.id.empty()) self->download_changed(v.id, apply_download(v));
         } else if (name == "engine_step") {
             s.engine_step = ev.value("text", "");
             self->refresh();
@@ -321,9 +497,10 @@ BrowseScreen::BrowseScreen(viewmodel::BaseViewModel& view_model, app::AssetManag
             yt.set_signed_in(true);
             s.last_signed_in = true;
             s.account_loaded = false;
-            for (auto& l : s.lists) {
-                l.loaded = false;  // everything changes once signed in
-                l.items.clear();
+            for (int i = 0; i < kListCount; ++i) {
+                if (i == kDownloads) continue;  // files on the device stay what they are
+                s.lists[i].loaded = false;  // everything changes once signed in
+                s.lists[i].items.clear();
             }
             s.menu_selected = 0;
             ensure_loaded();
@@ -333,6 +510,11 @@ BrowseScreen::BrowseScreen(viewmodel::BaseViewModel& view_model, app::AssetManag
 }
 
 BrowseScreen::~BrowseScreen() {
+    platform::set_key_hold_listener(nullptr);
+    if (S().hold_timer) {
+        lv_timer_delete(S().hold_timer);
+        S().hold_timer = nullptr;
+    }
     net::YouTube::instance().remove_listener(listener_);
     platform::clear_screen_key_handler(this);
     if (S().live == this) S().live = nullptr;
@@ -362,7 +544,7 @@ void BrowseScreen::build_content(lv_obj_t* content) {
     lv_obj_set_size(body_, kW, kBodyH);
     lv_obj_set_pos(body_, 0, kHeaderH);
 
-    hint_ = make_label(content, f_small_, kMuted, "");
+    hint_ = make_label(content, f_small_, kHintText, "");
     lv_obj_set_width(hint_, kW - 16);
     lv_label_set_long_mode(hint_, LV_LABEL_LONG_DOT);
     lv_obj_set_pos(hint_, 8, 170 - kHintH + 1);
@@ -392,7 +574,8 @@ void BrowseScreen::build_header(lv_obj_t* parent) {
     auto* tri = make_label(badge, f_icon_, 0xffffff, view::ICON_PLAY);
     lv_obj_set_style_text_font(tri, font("Phosphor-Fill.ttf", 9, &lv_font_montserrat_12), 0);
     lv_obj_center(tri);
-    auto* word = make_label(logo_, f_logo_, kText, APP_LAUNCHER_NAME);
+    auto* word = make_label(logo_, f_logo_, kText, logo_name());
+    logo_word_ = word;
     lv_obj_set_style_text_letter_space(word, -1, 0);
     lv_obj_align(word, LV_ALIGN_LEFT_MID, 24, -1);
 
@@ -475,16 +658,34 @@ void BrowseScreen::refresh() {
     update_hint();
 }
 
+void BrowseScreen::set_hint(const std::string& text, bool flash) {
+    lv_obj_set_style_text_color(hint_, lv_color_hex(flash ? 0xffffff : kHintText), 0);
+    view::set_label_text_if_changed(hint_, text.c_str());
+}
+
 void BrowseScreen::update_hint() {
     auto& s = S();
     const char* text;
+    if (!s.flash.empty() && static_cast<int32_t>(s.flash_until - lv_tick_get()) > 0) {
+        set_hint(s.flash, true);
+        return;
+    }
+    s.flash.clear();
+    const int list = current_list();
     if (s.typing) {
         text = "Type to search   OK search   Esc cancel";
+    } else if (s.picker.open) {
+        text = s.picker.options.empty() ? "Esc cancel" : "OK download   1-5 pick   Esc cancel";
+    } else if (list == kDownloads) {
+        if (!s.confirm_delete.empty()) text = "Ctrl+Del again to delete   any other key keeps it";
+        else if (s.lists[kDownloads].items.empty()) text = "Esc back";
+        else text = "OK play offline   Ctrl+Del delete   Esc back";
     } else if (s.signin) {
         text = "Esc stop signing in";
     } else if (current_list() >= 0 && !s.lists[current_list()].items.empty()) {
-        text = s.in_search ? "OK play   S search   Esc back" : "OK play   S search   R refresh   1 2 3 tabs";
-        if (s.tab == 2 && !s.in_search) text = "OK play   R refresh   Esc back";
+        text = s.in_search ? "OK play   D download   S search   Esc back"
+                           : "OK play   D download   S search   R refresh   1 2 3";
+        if (s.tab == 2 && !s.in_search) text = "OK play   D download   R refresh   Esc back";
     } else if (s.tab == 2) {
         const auto& yt = net::YouTube::instance();
         static char buf[96];
@@ -497,7 +698,7 @@ void BrowseScreen::update_hint() {
     } else {
         text = "S search   1 2 3 tabs";
     }
-    view::set_label_text_if_changed(hint_, text);
+    set_hint(text, false);
 }
 
 void BrowseScreen::build_message(const char* icon, const char* title, const char* detail, bool spinner) {
@@ -542,7 +743,12 @@ void BrowseScreen::rebuild_body() {
         build_message(nullptr, "Starting", "", true);
         return;
     }
-    if (!yt.engine_installed()) {
+    if (s.picker.open) {
+        build_picker();
+        return;
+    }
+    const bool downloads = current_list() == kDownloads;
+    if (!yt.engine_installed() && !downloads && (s.tab != 2 || yt.engine_busy())) {
         if (yt.engine_busy()) {
             build_message(nullptr, "Setting up YouTube", s.engine_step.empty() ? "Getting yt-dlp" : s.engine_step.c_str(),
                           true);
@@ -568,7 +774,16 @@ void BrowseScreen::rebuild_body() {
         return;
     }
     if (!l.error.empty() && l.items.empty()) {
-        build_message(view::ICON_WARNING, "Couldn't load", (l.error + "\nR to try again").c_str());
+        std::string detail = l.error + "\nR to try again";
+        if (net::looks_offline(l.error) && list != kDownloads) {
+            detail += "\nNo internet? Your downloads play offline: 3 > Downloads";
+        }
+        build_message(view::ICON_WARNING, "Couldn't load", detail.c_str());
+        return;
+    }
+    if (list == kDownloads && l.loaded && l.items.empty()) {
+        build_message(view::ICON_DOWNLOAD, "No downloads yet",
+                      "Highlight a video in any list and press D. Downloads play without internet.");
         return;
     }
     if (l.needs_signin && list == kHome) {
@@ -665,9 +880,15 @@ void BrowseScreen::build_list(int list) {
         lv_obj_set_style_text_line_space(title, -2, 0);
 
         std::string meta = v.channel;
-        const std::string views = format_views(v.views);
-        if (!views.empty()) meta += (meta.empty() ? "" : " \xC2\xB7 ") + views;
-        auto* channel = make_label(r, f_small_, kMuted, meta.c_str());
+        uint32_t meta_color = kMuted;
+        if (list == kDownloads) {
+            meta = download_meta(v, meta_color);
+        } else {
+            const std::string views = format_views(v.views);
+            if (!views.empty()) meta += (meta.empty() ? "" : " \xC2\xB7 ") + views;
+        }
+        auto* channel = make_label(r, f_small_, meta_color, meta.c_str());
+        row.meta = channel;
         lv_obj_set_pos(channel, 74, 29);
         lv_obj_set_height(channel, 13);
         lv_obj_set_width(channel, kW - 4 - 74 - 4);
@@ -707,6 +928,99 @@ void BrowseScreen::thumbnail_ready(const std::string& vid) {
     }
 }
 
+void BrowseScreen::download_changed(const std::string& vid, bool structural) {
+    auto& s = S();
+    if (structural) {
+        // The Account menu shows the count and progress; the list its rows.
+        if (s.tab == 2 && !s.picker.open && !s.signin && !s.typing) rebuild_body();
+        update_hint();
+        return;
+    }
+    if (shown_list_ == kDownloads) {
+        for (auto& row : rows_) {
+            if (row.vid != vid || !row.meta) continue;
+            for (const auto& v : s.lists[kDownloads].items) {
+                if (v.id != vid) continue;
+                uint32_t color = kMuted;
+                const std::string meta = download_meta(v, color);
+                view::set_label_text_if_changed(row.meta, meta.c_str());
+            }
+        }
+    } else if (s.tab == 2 && current_list() < 0 && !s.picker.open && !s.signin) {
+        rebuild_body();  // "Downloads  34%" in the menu
+    }
+}
+
+void BrowseScreen::build_picker() {
+    auto& p = S().picker;
+    std::string head = (p.downloaded ? "Already downloaded: " : "Download: ") + p.video.title;
+    auto* t = make_label(body_, f_title_, kText, head.c_str());
+    lv_obj_set_pos(t, 10, 2);
+    lv_obj_set_size(t, kW - 20, 16);  // one line: the options start right below
+    lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
+    if (p.loading) {
+        auto* box = lv_obj_create(body_);
+        style_plain(box);
+        lv_obj_set_size(box, kW, kBodyH - 20);
+        lv_obj_set_pos(box, 0, 20);
+        lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_row(box, 6, 0);
+        auto* sp = lv_spinner_create(box);
+        lv_obj_set_size(sp, 24, 24);
+        lv_obj_set_style_arc_width(sp, 3, LV_PART_MAIN);
+        lv_obj_set_style_arc_width(sp, 3, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_color(sp, lv_color_hex(0x303030), LV_PART_MAIN);
+        lv_obj_set_style_arc_color(sp, lv_color_hex(kRed), LV_PART_INDICATOR);
+        make_label(box, f_small_, kMuted, "Checking which qualities this video has");
+        return;
+    }
+    if (!p.error.empty()) {
+        std::string detail = p.error;
+        if (net::looks_offline(p.error)) detail += "\nNo internet? Your downloads play offline: 3 > Downloads";
+        auto* d = make_label(body_, f_small_, kMuted, detail.c_str());
+        lv_obj_set_pos(d, 10, 26);
+        lv_obj_set_width(d, kW - 20);
+        lv_label_set_long_mode(d, LV_LABEL_LONG_WRAP);
+        return;
+    }
+    constexpr int kOptionH = 16;
+    int y = 20;
+    for (std::size_t i = 0; i < p.options.size(); ++i) {
+        const auto& [height, bytes] = p.options[i];
+        auto* r = lv_obj_create(body_);
+        style_plain(r);
+        lv_obj_set_size(r, kW - 4, kOptionH);
+        lv_obj_set_pos(r, 2, y);
+        lv_obj_set_style_radius(r, 5, 0);
+        style_selectable(r);
+        set_selected(r, static_cast<int>(i) == p.selected);
+        const std::string key = std::to_string(i + 1);
+        auto* k = make_label(r, f_small_, kMuted, key.c_str());
+        lv_obj_align(k, LV_ALIGN_LEFT_MID, 12, 0);
+        auto* q = make_label(r, f_title_, kText, quality_name(height).c_str());
+        lv_obj_align(q, LV_ALIGN_LEFT_MID, 28, 0);
+        const std::string size = bytes > 0 ? "about " + format_size(bytes) : "";
+        auto* z = make_label(r, f_small_, kMuted, size.c_str());
+        lv_obj_align(z, LV_ALIGN_LEFT_MID, 72, 0);
+        if (height == kScreenPlays) {
+            auto* tag = make_label(r, f_small_, kText, "what this screen plays");
+            lv_obj_align(tag, LV_ALIGN_RIGHT_MID, -10, 0);
+        } else if (height > kScreenPlays) {
+            auto* tag = make_label(r, f_small_, 0x717171, "shown at 240p here");
+            lv_obj_align(tag, LV_ALIGN_RIGHT_MID, -10, 0);
+        }
+        menu_rows_.push_back(r);
+        y += kOptionH;
+    }
+    auto* note = make_label(body_, f_small_, kMuted,
+                            "Downloads can take a long time. Playback here is only 240p, so bigger "
+                            "files cost time and space without looking better.");
+    lv_obj_set_pos(note, 10, std::max(y + 3, kBodyH - 25));
+    lv_obj_set_width(note, kW - 20);
+    lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
+}
+
 void BrowseScreen::build_account() {
     auto& s = S();
     auto& yt = net::YouTube::instance();
@@ -714,11 +1028,11 @@ void BrowseScreen::build_account() {
     // Profile card.
     auto* card = lv_obj_create(body_);
     style_plain(card);
-    lv_obj_set_size(card, kW, 44);
+    lv_obj_set_size(card, kW, kCardH);
     lv_obj_set_pos(card, 0, 0);
     auto* avatar = lv_image_create(card);
     lv_obj_set_size(avatar, 32, 32);
-    lv_obj_set_pos(avatar, 10, 6);
+    lv_obj_set_pos(avatar, 10, 2);
     if (yt.signed_in() && yt.avatar()) {
         lv_image_set_src(avatar, yt.avatar());
     } else {
@@ -744,18 +1058,18 @@ void BrowseScreen::build_account() {
         sub = !s.handle.empty() ? s.handle : s.account_error;
     }
     auto* n = make_label(card, f_big_, kText, name.c_str());
-    lv_obj_set_pos(n, 52, 7);
+    lv_obj_set_pos(n, 52, 2);
     lv_obj_set_width(n, kW - 60);
     lv_label_set_long_mode(n, LV_LABEL_LONG_DOT);
     auto* h = make_label(card, f_small_, kMuted, sub.c_str());
-    lv_obj_set_pos(h, 52, 26);
+    lv_obj_set_pos(h, 52, 20);
     lv_obj_set_width(h, kW - 60);
     lv_label_set_long_mode(h, LV_LABEL_LONG_DOT);
 
     // Menu.
     const auto actions = menu_actions();
     s.menu_selected = std::clamp(s.menu_selected, 0, static_cast<int>(actions.size()) - 1);
-    int y = 46;
+    int y = kCardH;
     for (std::size_t i = 0; i < actions.size(); ++i) {
         const auto a = actions[i];
         const char* icon = view::ICON_ARROW_CLOCKWISE;
@@ -780,13 +1094,28 @@ void BrowseScreen::build_account() {
                 label = "Sign out";
                 break;
             case MenuAction::Engine:
-                icon = view::ICON_DOWNLOAD;
+                icon = view::ICON_ARROW_CLOCKWISE;
                 label = "Install the YouTube engine";
                 break;
+            case MenuAction::Downloads: {
+                icon = view::ICON_DOWNLOAD;
+                label = "Downloads";
+                const auto& dl = s.lists[kDownloads];
+                int pct = -1;
+                const int active = active_downloads(pct);
+                if (active > 0 && pct >= 0) {
+                    label += "  \xC2\xB7  downloading " + std::to_string(pct) + "%";
+                } else if (active > 0) {
+                    label += "  \xC2\xB7  waiting";
+                } else if (dl.loaded && !dl.items.empty()) {
+                    label += "  (" + std::to_string(dl.items.size()) + ")";
+                }
+                break;
+            }
         }
         auto* r = lv_obj_create(body_);
         style_plain(r);
-        lv_obj_set_size(r, kW - 4, 20);
+        lv_obj_set_size(r, kW - 4, kMenuRowH);
         lv_obj_set_pos(r, 2, y);
         lv_obj_set_style_radius(r, 6, 0);
         style_selectable(r);
@@ -796,7 +1125,7 @@ void BrowseScreen::build_account() {
         auto* t = make_label(r, f_title_, color, label.c_str());
         lv_obj_align(t, LV_ALIGN_LEFT_MID, 38, 0);
         menu_rows_.push_back(r);
-        y += 20;
+        y += kMenuRowH;
     }
 }
 
@@ -828,6 +1157,76 @@ void BrowseScreen::build_signin() {
 }
 
 // ---- keys -------------------------------------------------------------------
+
+namespace {
+
+constexpr uint32_t kHoldMs = 1000;
+
+std::string alt_logo_path() {
+    const char* xdg = std::getenv("XDG_CONFIG_HOME");
+    const char* home = std::getenv("HOME");
+    const std::string base = xdg && *xdg ? xdg : std::string(home ? home : "/tmp") + "/.config";
+    return base + "/zerotube/alt-logo";
+}
+
+bool alt_logo() {
+    std::error_code ec;
+    return std::filesystem::exists(alt_logo_path(), ec);
+}
+
+void set_alt_logo(bool on) {
+    std::error_code ec;
+    const std::string path = alt_logo_path();
+    if (on) {
+        std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+        if (FILE* f = std::fopen(path.c_str(), "w")) std::fclose(f);
+    } else {
+        std::filesystem::remove(path, ec);
+    }
+}
+
+// Only while the app is still on its first load since launch.
+bool first_loading() {
+    auto& s = S();
+    if (s.typing || s.picker.open || s.signin) return false;
+    for (int i = 0; i < kListCount; ++i) {
+        if (i != kDownloads && s.lists[i].loaded) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool BrowseScreen::logo_alt_ = alt_logo();
+
+const char* BrowseScreen::logo_name() {
+    if (!logo_alt_) return APP_LAUNCHER_NAME;
+    return std::string(APP_LAUNCHER_NAME) == "YouTube" ? "ZeroTube" : "YouTube";
+}
+
+void BrowseScreen::hold_listener(uint32_t key, bool down) {
+    auto& s = S();
+    if (key != 'y' && key != 'Y') return;
+    if (!down) {
+        if (s.hold_timer) {
+            lv_timer_delete(s.hold_timer);
+            s.hold_timer = nullptr;
+        }
+        return;
+    }
+    if (s.hold_timer || !first_loading()) return;
+    s.hold_timer = lv_timer_create(
+        [](lv_timer_t* t) {
+            auto& s = S();
+            s.hold_timer = nullptr;
+            lv_timer_delete(t);
+            if (!first_loading() || !s.live) return;
+            logo_alt_ = !logo_alt_;
+            set_alt_logo(logo_alt_);
+            view::set_label_text_if_changed(s.live->logo_word_, logo_name());
+        },
+        kHoldMs, nullptr);
+}
 
 bool BrowseScreen::key_handler(uint32_t key, void* user_data) {
     return static_cast<BrowseScreen*>(user_data)->on_key(key);
@@ -950,10 +1349,18 @@ bool BrowseScreen::on_account_key(uint32_t key) {
                         s.account_loaded = false;
                         s.name.clear();
                         s.handle.clear();
-                        for (auto& l : s.lists) l = ListState{};
+                        for (int i = 0; i < kListCount; ++i) {
+                            if (i != kDownloads) s.lists[i] = ListState{};
+                        }
                         s.menu_selected = 0;
                         notify();
                     });
+                    return true;
+                case MenuAction::Downloads:
+                    s.in_downloads = true;
+                    s.confirm_delete.clear();
+                    if (!s.lists[kDownloads].loading) load_list(kDownloads, "");  // a fresh look at the folder
+                    else refresh();
                     return true;
                 case MenuAction::Engine:
                     s.engine_failed = false;
@@ -972,6 +1379,7 @@ bool BrowseScreen::on_key(uint32_t key) {
     auto& s = S();
     auto& yt = net::YouTube::instance();
     if (s.typing) return on_search_key(key);
+    if (s.picker.open) return on_picker_key(key);
 
     if (s.signin) {
         if (key == LV_KEY_ESC) {
@@ -1010,7 +1418,7 @@ bool BrowseScreen::on_key(uint32_t key) {
             break;
     }
 
-    if (!yt.engine_installed()) {
+    if (!yt.engine_installed() && s.tab != 2) {
         if (key == LV_KEY_ENTER && !yt.engine_busy() && yt.ready()) {
             s.engine_failed = false;
             yt.setup_engine();
@@ -1021,6 +1429,7 @@ bool BrowseScreen::on_key(uint32_t key) {
 
     const int list = current_list();
     if (list < 0) return on_account_key(key);
+    if (list == kDownloads) return on_downloads_key(key);
 
     auto& l = s.lists[list];
     switch (key) {
@@ -1032,6 +1441,12 @@ bool BrowseScreen::on_key(uint32_t key) {
             return true;
         case LV_KEY_ENTER:
             open_selected();
+            return true;
+        case 'd':
+        case 'D':
+            if (l.selected >= 0 && l.selected < static_cast<int>(l.items.size())) {
+                open_picker(l.items[static_cast<std::size_t>(l.selected)]);
+            }
             return true;
         case 'r':
         case 'R':
@@ -1057,12 +1472,105 @@ bool BrowseScreen::on_key(uint32_t key) {
     }
 }
 
+bool BrowseScreen::on_picker_key(uint32_t key) {
+    auto& p = S().picker;
+    if (key == LV_KEY_ESC) {
+        p.open = false;
+        refresh();
+        return true;
+    }
+    if (p.loading) return true;
+    if (!p.error.empty()) {
+        if (key == 'r' || key == 'R') open_picker(p.video);
+        return true;
+    }
+    const int n = static_cast<int>(p.options.size());
+    int choose = -1;
+    if (key == LV_KEY_UP || key == LV_KEY_DOWN) {
+        const int next = std::clamp(p.selected + (key == LV_KEY_UP ? -1 : 1), 0, n - 1);
+        if (next != p.selected && !menu_rows_.empty()) {
+            set_selected(menu_rows_[static_cast<std::size_t>(p.selected)], false);
+            set_selected(menu_rows_[static_cast<std::size_t>(next)], true);
+            p.selected = next;
+        }
+        return true;
+    }
+    if (key == LV_KEY_ENTER) choose = p.selected;
+    if (key >= '1' && key < static_cast<uint32_t>('1' + n)) choose = static_cast<int>(key - '1');
+    if (choose >= 0 && choose < n) {
+        start_download(p.video, p.options[static_cast<std::size_t>(choose)].first);
+        p.open = false;
+        refresh();
+    }
+    return true;  // the picker keeps every key while open
+}
+
+bool BrowseScreen::on_downloads_key(uint32_t key) {
+    auto& s = S();
+    auto& l = s.lists[kDownloads];
+    const bool has_row = l.selected >= 0 && l.selected < static_cast<int>(l.items.size());
+    const std::string pending_delete = s.confirm_delete;
+    s.confirm_delete.clear();  // any other key cancels a half-done delete
+    if (!pending_delete.empty() && key != platform::kKeyCtrlDelete) update_hint();
+    switch (key) {
+        case LV_KEY_UP:
+            select_row(l.selected - 1, true);
+            return true;
+        case LV_KEY_DOWN:
+            select_row(l.selected + 1, true);
+            return true;
+        case LV_KEY_ENTER: {
+            if (!has_row) return true;
+            const auto& v = l.items[static_cast<std::size_t>(l.selected)];
+            if (v.state == "done") open_selected();
+            else if (v.state == "failed" || v.state == "stopped") start_download(v, v.height);
+            else flash("Still downloading. It plays once it is done.");
+            return true;
+        }
+        case 'd':
+        case 'D':
+            if (has_row) {
+                const auto& v = l.items[static_cast<std::size_t>(l.selected)];
+                if (v.state == "failed" || v.state == "stopped") start_download(v, v.height);
+            }
+            return true;
+        case platform::kKeyCtrlDelete: {
+            if (!has_row) return true;
+            const net::Video v = l.items[static_cast<std::size_t>(l.selected)];
+            if (pending_delete != v.id) {
+                s.confirm_delete = v.id;
+                update_hint();
+                return true;
+            }
+            net::YouTube::instance().request({{"cmd", "dl_delete"}, {"vid", v.id}}, s.owner,
+                                             [](const net::YouTube::Json& reply) {
+                if (!reply.value("ok", false)) flash("Couldn't delete: " + reply.value("error", std::string("?")));
+            });
+            l.items.erase(l.items.begin() + l.selected);
+            l.selected = std::max(0, std::min(l.selected, static_cast<int>(l.items.size()) - 1));
+            flash("Deleted: " + v.title);
+            rebuild_body();
+            return true;
+        }
+        case 'r':
+        case 'R':
+            if (!l.loading) load_list(kDownloads, "");
+            return true;
+        case LV_KEY_ESC:
+            s.in_downloads = false;
+            refresh();
+            return true;
+        default:
+            return false;
+    }
+}
+
 void BrowseScreen::open_selected() {
     if (shown_list_ < 0) return;
     auto& l = S().lists[shown_list_];
     if (l.selected < 0 || l.selected >= static_cast<int>(l.items.size())) return;
     const auto& v = l.items[static_cast<std::size_t>(l.selected)];
-    view_model().play({v.id, v.title, v.channel, v.duration});
+    view_model().play({v.id, v.title, v.channel, v.duration, shown_list_ == kDownloads ? v.path : ""});
 }
 
 }  // namespace screen

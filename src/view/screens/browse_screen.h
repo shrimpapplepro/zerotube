@@ -28,15 +28,23 @@ public:
     // Called by the state when a list or the account changes.
     void refresh();
     void thumbnail_ready(const std::string& vid);
+    // A download moved on: redraw its row, or the body when its state changed.
+    void download_changed(const std::string& vid, bool structural);
+    void refresh_hint() { if (hint_) update_hint(); }
 
 protected:
     void build_content(lv_obj_t* content) override;
 
 private:
     static bool key_handler(uint32_t key, void* user_data);
+    static void hold_listener(uint32_t key, bool down);
+    static const char* logo_name();
+    static bool logo_alt_;
     bool on_key(uint32_t key);
     bool on_search_key(uint32_t key);
     bool on_account_key(uint32_t key);
+    bool on_picker_key(uint32_t key);
+    bool on_downloads_key(uint32_t key);
 
     void build_header(lv_obj_t* parent);
     void update_header();
@@ -45,7 +53,9 @@ private:
     void build_message(const char* icon, const char* title, const char* detail, bool spinner = false);
     void build_account();
     void build_signin();
+    void build_picker();
     void update_hint();
+    void set_hint(const std::string& text, bool flash);
     void select_row(int index, bool scroll);
     void open_selected();
     void start_search();
@@ -59,6 +69,7 @@ private:
 
     lv_obj_t* header_ = nullptr;
     lv_obj_t* logo_ = nullptr;
+    lv_obj_t* logo_word_ = nullptr;
     lv_obj_t* chips_ = nullptr;
     lv_obj_t* chip_[3] = {};
     lv_obj_t* search_icon_ = nullptr;
@@ -70,6 +81,7 @@ private:
     struct Row {
         lv_obj_t* obj = nullptr;
         lv_obj_t* thumb = nullptr;
+        lv_obj_t* meta = nullptr;
         std::string vid;
     };
     std::vector<Row> rows_;

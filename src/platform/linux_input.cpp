@@ -37,10 +37,12 @@ void* modal_key_user_data = nullptr;
 // Device-side Shift state. The desktop virtual keypad does its own modifier
 // decoding, so this is only meaningful for the evdev path.
 bool shift_held = false;
+bool ctrl_held = false;
 EscListener esc_listener = nullptr;
 #endif
 uint32_t last_key = 0;
 bool last_key_pressed = false;
+KeyHoldListener key_hold_listener = nullptr;
 bool text_input_mode = false;
 
 #if !USE_DESKTOP
@@ -350,6 +352,14 @@ void evdev_read_cb(lv_indev_t* indev, lv_indev_data_t* data) {
             continue;
         }
 
+        // Ctrl likewise: tracked for Ctrl+Del, never a key of its own.
+        if (input.code == KEY_LEFTCTRL || input.code == KEY_RIGHTCTRL) {
+            if (input.value != 2) {
+                ctrl_held = input.value != 0;
+            }
+            continue;
+        }
+
         uint32_t key = keypad->cp0_keypad ? map_cp0_sym_key(input.code) : 0;
         const bool sym_symbol = key != 0;
         if (!key) key = map_evdev_key(input.code);
@@ -357,7 +367,10 @@ void evdev_read_cb(lv_indev_t* indev, lv_indev_data_t* data) {
             continue;
         }
 
-        if (sym_symbol) {
+        if (ctrl_held && (key == LV_KEY_BACKSPACE || key == LV_KEY_DEL)) {
+            key = kKeyCtrlDelete;
+        }
+        else if (sym_symbol) {
             // already the printed symbol; Shift does not change it
         }
         else if (shift_held && key >= 'a' && key <= 'z') {
@@ -371,6 +384,7 @@ void evdev_read_cb(lv_indev_t* indev, lv_indev_data_t* data) {
             }
         }
 
+        notify_key_hold(key, input.value != 0);
         keypad->key = key;
         keypad->state = input.value ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
         keypad->router_event_pending = true;
@@ -612,8 +626,20 @@ void inject_key(uint32_t key) {
     dispatch_key(key);
 }
 
+void set_key_hold_listener(KeyHoldListener listener) {
+    key_hold_listener = listener;
+}
+
+void notify_key_hold(uint32_t key, bool down) {
+    if (key_hold_listener) key_hold_listener(key, down);
+}
+
 void set_esc_listener(EscListener listener) {
+#if !USE_DESKTOP
     esc_listener = listener;
+#else
+    (void)listener;  // the simulator's keypad has no Esc hold to report
+#endif
 }
 
 } // namespace platform

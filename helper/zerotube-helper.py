@@ -25,6 +25,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import socketserver
 import sys
@@ -40,6 +41,32 @@ COOKIES = os.path.join(CONFIG_DIR, "cookies.txt")
 # Thumbnails are throwaway: keep them in RAM (tmpfs), not on the SD card.
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
 THUMBS = os.path.join(RUNTIME, APP, "thumbs")
+DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share"), APP)
+
+
+def videos_dir():
+    """The user's Videos folder (xdg-user-dirs), then a zerotube folder in it."""
+    forced = os.environ.get("ZEROTUBE_DOWNLOADS")
+    if forced:
+        return forced
+    base = os.path.join(HOME, "Videos")
+    try:
+        cfg = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "user-dirs.dirs")
+        with open(cfg, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r'\s*XDG_VIDEOS_DIR="(.*)"', line)
+                if m:
+                    path = m.group(1).replace("$HOME", HOME)
+                    if path and path.rstrip("/") != HOME:
+                        base = path
+    except OSError:
+        pass
+    return os.path.join(base, APP)
+
+
+DOWNLOADS = videos_dir()
+DOWNLOAD_INDEX = os.path.join(DATA_DIR, "downloads.json")
+KEPT_THUMBS = os.path.join(DATA_DIR, "thumbs")  # downloads' thumbnails (small, ~4 KB each)
 SIGNIN_PORT = int(os.environ.get("ZEROTUBE_SIGNIN_PORT", "8791"))
 CHUNK = 1 << 20  # googlevideo serves ranges this size at full speed
 
@@ -318,18 +345,22 @@ def page_videos(obj, out):
 
 def popular_nearby(limit):
     columns = [None] * len(POPULAR_CHANNELS)
+    errors = []
 
     def fetch(i):
         try:
             columns[i] = [it for it in page_videos(innertube_browse(POPULAR_CHANNELS[i]), []) if it]
         except Exception as exc:
             log("popular", POPULAR_CHANNELS[i], exc)
+            errors.append(exc)
 
     threads = [threading.Thread(target=fetch, args=(i,)) for i in range(len(POPULAR_CHANNELS))]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
+    if len(errors) == len(POPULAR_CHANNELS):
+        raise errors[0]  # offline: say so, rather than an empty feed
     columns = [c for c in columns if c]
     items, seen = [], set()
     # Interleave the channels so news and sport alternate instead of 20 news in a row.
@@ -348,6 +379,9 @@ _thumb_sem = threading.Semaphore(4)
 
 def fetch_thumb(vid, url):
     path = os.path.join(THUMBS, vid + ".jpg")
+    kept = os.path.join(KEPT_THUMBS, vid + ".jpg")
+    if os.path.exists(kept):  # a download's: there offline too
+        path = kept
     if os.path.exists(path):
         send({"ev": "thumb", "vid": vid, "path": path})
         return
@@ -554,20 +588,28 @@ def resolve(vid, cookies):
         return y.extract_info("https://www.youtube.com/watch?v=" + vid, download=False)
 
 
-def cmd_resolve(req):
+def check_vid(req):
     vid = req.get("vid") or ""
     if not re.fullmatch(r"[\w-]{11}", vid):
         raise ValueError("bad video id")
+    return vid
+
+
+def extract(vid):
     # Signed out first: today that path needs no JavaScript challenge solving,
     # which the CM0 would spend a minute on. Signed in (members-only,
     # age-gated) only when that fails.
     try:
-        info = resolve(vid, cookies=False)
+        return resolve(vid, cookies=False)
     except Exception as first:
         if not signed_in():
             raise
         log("anonymous resolve failed, retrying signed in:", first)
-        info = resolve(vid, cookies=True)
+        return resolve(vid, cookies=True)
+
+
+def cmd_resolve(req):
+    info = extract(check_vid(req))
     with _streams_lock:
         _streams.clear()  # one video at a time
     fmts = info.get("requested_formats") or [info]
@@ -594,6 +636,383 @@ def cmd_resolve(req):
         "duration": int(info.get("duration") or 0),
         "live": bool(info.get("is_live")),
     }
+
+
+# ---- downloads ---------------------------------------------------------------
+# Videos kept for watching offline: <Videos>/zerotube/<title> [<id>].mp4, so any
+# file manager or player sees them. The panel shows 240p whatever the file, so
+# the app steers people to small files. One download runs at a time (the CM0
+# has one slow Wi-Fi link); progress reaches the app as {"ev": "dl", "item":
+# {...}}, at most about once a second. What the files themselves do not say
+# (channel, quality, a download a quit cut short) lives in DOWNLOAD_INDEX; a
+# file the index does not know still shows, titled from its name.
+
+QUALITIES = (144, 240, 360, 480, 720)
+FILE_RE = re.compile(r"\[([\w-]{11})\]\.(mp4|mkv|webm|m4a)$")
+_dl_cv = threading.Condition()
+_dl_queue = []   # vids waiting their turn
+_dl_items = {}   # vid -> item, while queued / downloading / failed
+_dl_cancel = set()
+_index_lock = threading.Lock()
+
+
+def load_index():
+    try:
+        with open(DOWNLOAD_INDEX, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_index(index):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = DOWNLOAD_INDEX + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(index, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, DOWNLOAD_INDEX)
+
+
+def index_set(vid, entry):
+    with _index_lock:
+        index = load_index()
+        if entry is None:
+            if index.pop(vid, None) is None:
+                return
+        else:
+            index[vid] = entry
+        save_index(index)
+
+
+def downloaded_files():
+    out = {}
+    try:
+        names = os.listdir(DOWNLOADS)
+    except OSError:
+        return out
+    for name in names:
+        m = FILE_RE.search(name)
+        if m and not name.startswith("."):
+            out[m.group(1)] = os.path.join(DOWNLOADS, name)
+    return out
+
+
+def remove_partials(vid):
+    tag = "[%s]" % vid
+    for folder in (DOWNLOADS, os.path.join(DOWNLOADS, ".partial")):
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for name in names:
+            if tag in name and not FILE_RE.search(name):
+                try:
+                    os.remove(os.path.join(folder, name))
+                except OSError:
+                    pass
+    try:
+        os.rmdir(os.path.join(DOWNLOADS, ".partial"))  # only when empty
+    except OSError:
+        pass
+
+
+def short_side(f):
+    # "240p" is the short side, so a vertical Short's 240x426 counts as 240p.
+    w, h = f.get("width") or 0, f.get("height") or 0
+    return min(w, h) if w and h else h
+
+
+def fmt_size(f, duration):
+    size = f.get("filesize") or f.get("filesize_approx")
+    if not size and f.get("tbr") and duration:
+        size = f["tbr"] * 125 * duration  # kbit/s -> bytes
+    return int(size or 0)
+
+
+def has(f, kind):
+    return f.get(kind) not in (None, "none")
+
+
+def cmd_dl_formats(req):
+    vid = check_vid(req)
+    info = extract(vid)
+    if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming", "post_live"):
+        raise ValueError("Live streams can't be downloaded")
+    dur = info.get("duration") or 0
+    fmts = [f for f in info.get("formats") or []
+            if f.get("url") and not (f.get("protocol") or "").startswith(("m3u8", "http_dash"))]
+    audio = [f for f in fmts if has(f, "acodec") and not has(f, "vcodec")]
+    best_audio = max([f for f in audio if f.get("ext") == "m4a"] or audio,
+                     key=lambda f: f.get("abr") or 0, default=None)
+    audio_size = fmt_size(best_audio, dur) if best_audio else 0
+    options = []
+    for q in QUALITIES:
+        video = [f for f in fmts if has(f, "vcodec") and short_side(f) == q]
+        if not video:
+            continue
+        h264 = [f for f in video if (f.get("vcodec") or "").startswith("avc1")]
+        pick = max(h264 or video, key=lambda f: f.get("tbr") or 0)
+        size = fmt_size(pick, dur) + (0 if has(pick, "acodec") else audio_size)
+        options.append({"height": q, "size": size})
+    if not options:
+        options.append({"height": 0, "size": 0})  # whatever YouTube has
+    return {
+        "options": options,
+        "title": info.get("title") or "",
+        "channel": info.get("channel") or info.get("uploader") or "",
+        "duration": int(dur),
+        "downloaded": vid in downloaded_files(),
+    }
+
+
+def emit_dl(item):
+    send({"ev": "dl", "item": dict(item)})
+
+
+def cmd_download(req):
+    vid = check_vid(req)
+    with _dl_cv:
+        cur = _dl_items.get(vid)
+        if cur and cur["state"] in ("queued", "downloading", "saving"):
+            return {"item": dict(cur)}
+        item = {
+            "id": vid,
+            "title": req.get("title") or "",
+            "channel": req.get("channel") or "",
+            "duration": int(req.get("duration") or 0),
+            "height": int(req.get("height") or 0),
+            "state": "queued",
+            "pct": 0,
+            "size": 0,
+            "added": time.time(),
+        }
+        _dl_items[vid] = item
+        _dl_cancel.discard(vid)
+        _dl_queue.append(vid)
+        _dl_cv.notify()
+    entry = {k: item[k] for k in ("title", "channel", "duration", "height", "added")}
+    entry["state"] = "partial"  # until it finishes: a quit mid-way shows as stopped
+    index_set(vid, entry)
+    log("download queued", vid, "%dp" % item["height"])
+    emit_dl(item)
+    return {"item": dict(item)}
+
+
+class Cancelled(Exception):
+    pass
+
+
+def run_download(item, cookies):
+    vid, height = item["id"], item["height"]
+    os.makedirs(DOWNLOADS, exist_ok=True)
+    seen = {}  # file being fetched -> (bytes done, bytes total)
+    state = {"planned": 0, "last": 0.0}
+
+    def progress(d):
+        if vid in _dl_cancel:
+            raise Cancelled()
+        name = d.get("filename") or ""
+        if d.get("status") == "finished":
+            total = d.get("total_bytes") or d.get("downloaded_bytes") or 0
+            seen[name] = (total, total)
+        else:
+            seen[name] = (d.get("downloaded_bytes") or 0,
+                          d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
+        done = sum(a for a, _ in seen.values())
+        total = max(state["planned"], sum(b for _, b in seen.values()))
+        pct = min(99, done * 100 // total) if total else 0
+        now = time.monotonic()
+        if pct != item["pct"] and now - state["last"] >= 1:
+            state["last"] = now
+            item.update(pct=pct, size=total, done=done)
+            emit_dl(item)
+
+    def postprocess(d):
+        if d.get("status") == "started" and item["state"] != "saving":
+            item["state"] = "saving"
+            emit_dl(item)
+
+    if shutil.which("ffmpeg"):
+        fmt = "bv*+ba/b"
+    else:
+        fmt = "b"  # no way to join separate video and audio: one file that has both
+    sort = ["res:%d" % height, "vcodec:h264", "acodec:aac"] if height else ["vcodec:h264", "acodec:aac"]
+    runtimes = {"deno": {"path": None}, "quickjs": {"path": None}} if cookies else {}
+    with ydl(cookies=cookies, js_runtimes=runtimes, format=fmt, format_sort=sort,
+             merge_output_format="mp4", skip_download=False, continuedl=True, noprogress=True,
+             paths={"home": DOWNLOADS, "temp": os.path.join(DOWNLOADS, ".partial")},
+             outtmpl={"default": "%(title).90B [%(id)s].%(ext)s"},
+             http_chunk_size=4 << 20,  # ranged GETs dodge googlevideo's throttling
+             retries=10, fragment_retries=10,
+             progress_hooks=[progress], postprocessor_hooks=[postprocess]) as y:
+        # Pick the formats first: their sizes are the progress total and the
+        # free-space check (a hook only sees the one file it is fetching).
+        info = y.extract_info("https://www.youtube.com/watch?v=" + vid, download=False)
+        fs = info.get("requested_formats") or [info]
+        state["planned"] = sum(fmt_size(f, info.get("duration") or 0) for f in fs) or 1
+        free = shutil.disk_usage(DOWNLOADS).free
+        if state["planned"] + (64 << 20) > free:
+            raise RuntimeError("Not enough free space (%d MB needed, %d MB free)"
+                               % (state["planned"] >> 20, free >> 20))
+        item.update(size=state["planned"])
+        emit_dl(item)
+        info = y.process_ie_result(info, download=True)
+        path = ((info.get("requested_downloads") or [{}])[0].get("filepath")
+                or y.prepare_filename(info))
+    if not path or not os.path.exists(path):
+        raise RuntimeError("the download left no file")
+    return path, info
+
+
+def keep_thumb(vid):
+    try:
+        os.makedirs(KEPT_THUMBS, exist_ok=True)
+        kept = os.path.join(KEPT_THUMBS, vid + ".jpg")
+        cached = os.path.join(THUMBS, vid + ".jpg")
+        if os.path.exists(cached):
+            shutil.copyfile(cached, kept)
+        else:
+            req = urllib.request.Request(thumb_url(vid), headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                data = r.read()
+            with open(kept, "wb") as f:
+                f.write(data)
+    except Exception as exc:
+        log("keep thumb", vid, exc)
+
+
+def download_worker():
+    while True:
+        with _dl_cv:
+            while not _dl_queue:
+                _dl_cv.wait()
+            vid = _dl_queue.pop(0)
+            item = _dl_items.get(vid)
+            if not item:
+                continue
+            item["state"] = "downloading"
+        emit_dl(item)
+        log("download start", vid)
+        try:
+            try:
+                path, info = run_download(item, cookies=False)
+            except (Cancelled, RuntimeError):
+                raise
+            except Exception as first:
+                if not signed_in() or vid in _dl_cancel:
+                    raise
+                log("anonymous download failed, retrying signed in:", first)
+                path, info = run_download(item, cookies=True)
+        except Exception as exc:
+            cancelled = vid in _dl_cancel or isinstance(exc, Cancelled) or "Cancelled" in repr(exc)
+            with _dl_cv:
+                _dl_cancel.discard(vid)
+                if cancelled:
+                    _dl_items.pop(vid, None)
+            if cancelled:
+                remove_partials(vid)
+                log("download cancelled", vid)
+                continue  # dl_delete already told the app
+            item.update(state="failed", error=short_error(exc))
+            log("download failed", vid, repr(exc)[:300])
+            emit_dl(item)
+            continue
+        with _dl_cv:
+            cancelled = vid in _dl_cancel
+            _dl_cancel.discard(vid)
+            _dl_items.pop(vid, None)
+        if cancelled:  # deleted while ffmpeg was joining the parts
+            for p in (path,):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+            remove_partials(vid)
+            continue
+        size = os.path.getsize(path)
+        item.update(state="done", pct=100, size=size, path=path,
+                    title=item["title"] or info.get("title") or "",
+                    channel=item["channel"] or info.get("channel") or info.get("uploader") or "",
+                    duration=item["duration"] or int(info.get("duration") or 0))
+        index_set(vid, {k: item[k] for k in ("title", "channel", "duration", "height", "added")}
+                  | {"state": "done"})
+        remove_partials(vid)  # leftovers, and the .partial folder once empty
+        keep_thumb(vid)
+        log("download done", vid, path, "%d MB" % (size >> 20))
+        emit_dl(item)
+
+
+threading.Thread(target=download_worker, daemon=True).start()
+
+
+def cmd_downloads(req):
+    index = load_index()
+    files = downloaded_files()
+    with _dl_cv:
+        active = [dict(_dl_items[v]) for v in list(_dl_items)]
+    active_ids = {a["id"] for a in active}
+    items = []
+    for vid, path in files.items():
+        if vid in active_ids:
+            continue
+        meta = index.get(vid) or {}
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        items.append({
+            "id": vid,
+            "title": meta.get("title") or FILE_RE.sub("", os.path.basename(path)).strip(),
+            "channel": meta.get("channel") or "",
+            "duration": meta.get("duration") or 0,
+            "height": meta.get("height") or 0,
+            "state": "done",
+            "path": path,
+            "size": st.st_size,
+            "added": meta.get("added") or st.st_mtime,
+        })
+    stale = False
+    for vid, meta in index.items():
+        if vid in active_ids or vid in files:
+            continue
+        if meta.get("state") == "partial":
+            # The app quit mid-download: D picks it up where it stopped.
+            items.append(dict(meta, id=vid, state="stopped", pct=0, size=0))
+        else:
+            stale = True  # deleted outside the app
+    if stale:
+        with _index_lock:
+            index = load_index()
+            for vid in [v for v, m in index.items() if m.get("state") == "done" and v not in files]:
+                index.pop(vid)
+            save_index(index)
+    items.sort(key=lambda it: -(it.get("added") or 0))
+    return {"items": active + items, "folder": DOWNLOADS}
+
+
+def cmd_dl_delete(req):
+    vid = check_vid(req)
+    with _dl_cv:
+        item = _dl_items.get(vid)
+        if item and item["state"] in ("downloading", "saving"):
+            _dl_cancel.add(vid)  # the worker stops and cleans up
+        else:
+            _dl_items.pop(vid, None)
+            if vid in _dl_queue:
+                _dl_queue.remove(vid)
+    path = downloaded_files().get(vid)
+    if path:
+        os.remove(path)
+    remove_partials(vid)
+    index_set(vid, None)
+    try:
+        os.remove(os.path.join(KEPT_THUMBS, vid + ".jpg"))
+    except OSError:
+        pass
+    log("download deleted", vid)
+    return {"deleted": vid}
 
 
 # ---- account ---------------------------------------------------------------
@@ -967,9 +1386,13 @@ HANDLERS = {
     "signout": cmd_signout,
     "signin_start": cmd_signin_start,
     "signin_stop": stop_signin,
+    "dl_formats": cmd_dl_formats,
+    "download": cmd_download,
+    "downloads": cmd_downloads,
+    "dl_delete": cmd_dl_delete,
 }
 
-NEEDS_ENGINE = {"search", "feed", "resolve", "account"}
+NEEDS_ENGINE = {"search", "feed", "resolve", "account", "dl_formats", "download"}
 
 
 def short_error(exc):
@@ -983,6 +1406,9 @@ def short_error(exc):
         return "This video is private"
     if "members" in msg.lower():
         return "Members-only video"
+    if re.search(r"Errno|timed out|getaddrinfo|Unable to download|Connection (refused|reset)|"
+                 r"Network is unreachable|Temporary failure|urlopen error|RemoteDisconnected", msg):
+        return "No connection to YouTube (check Wi-Fi)"
     return msg[:160]
 
 

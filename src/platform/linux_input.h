@@ -11,6 +11,8 @@ namespace platform {
 // so code ported either way keeps working.
 constexpr uint32_t kSpecialKeyBase = 0x200000U;
 constexpr uint32_t kKeyPrintScreen = kSpecialKeyBase | 18U;
+// Ctrl+Del (Ctrl held with Del/Backspace): delete the highlighted thing.
+constexpr uint32_t kKeyCtrlDelete = kSpecialKeyBase | 19U;
 
 void init_key_input(lv_display_t* display);
 
@@ -30,6 +32,11 @@ void attach_key_router(lv_indev_t* indev);
 // Called on the Esc key's press (true) and release (false), device only.
 using EscListener = void (*)(bool down);
 void set_esc_listener(EscListener listener);
+// Every decoded key's press (true) and release (false), for holds. The device
+// reports both; the simulator only what notify_key_hold() is given.
+using KeyHoldListener = void (*)(uint32_t key, bool down);
+void set_key_hold_listener(KeyHoldListener listener);
+void notify_key_hold(uint32_t key, bool down);
 
 // Text entry claims the letter keys. While this is on, F/Z/X/C stay letters;
 // while it is off they steer as arrows (see the CP0 key spec). Installing a

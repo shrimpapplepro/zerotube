@@ -459,7 +459,7 @@ void DesktopVirtualKeypad::handle_key(uint8_t key_index) {
             log_modifiers();
             return;
         case KeyKind::Backspace:
-            emit_recognized(fn_active_ ? LV_KEY_DEL : LV_KEY_BACKSPACE);
+            emit_recognized(ctrl_active_ ? platform::kKeyCtrlDelete : fn_active_ ? LV_KEY_DEL : LV_KEY_BACKSPACE);
             clear_one_shot_modifiers();
             return;
         case KeyKind::Enter:

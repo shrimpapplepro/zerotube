@@ -23,6 +23,7 @@ struct PlayRequest {
     std::string title;
     std::string channel;
     int duration = 0;
+    std::string local_path;  // a downloaded file: play it, no network
 };
 
 class BaseModel {

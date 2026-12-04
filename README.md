@@ -5,7 +5,7 @@
 A small YouTube player for the CardputerZero's 320x170 screen, in YouTube's own dark colours.
 Three tabs (**For you**, **Subs**, **Account**), search, a list of videos with tiny
 thumbnails, titles and channel names, and one key to start watching. No comments, no
-shorts shelf, nothing else.
+shorts shelf, nothing else. Videos can be downloaded to watch offline.
 
 ZeroTube is an unofficial personal app. It is not made by or affiliated with Google or YouTube.
 
@@ -18,6 +18,7 @@ ZeroTube is an unofficial personal app. It is not made by or affiliated with Goo
 | | `OK` | play the video now |
 | | `S` | search (type, `OK` to search, `Esc` to cancel) |
 | | `R` | reload the list |
+| | `D` | download the highlighted video (pick a quality: `OK` or `1`-`5`) |
 | | `Esc` | leave search results / a list opened from Account |
 | Player | `OK` or `Space` | pause / play (at the end: replay) |
 | | `Z`/`C` (←/→) | back / forward 10 s |
@@ -25,6 +26,22 @@ ZeroTube is an unofficial personal app. It is not made by or affiliated with Goo
 | | `Esc` | back to the list |
 | Account | `OK` | open History, Watch later, Liked videos; sign in or out |
 | | `U` | update yt-dlp |
+| Downloads | `OK` | play offline (a failed or stopped one: try again) |
+| | `Ctrl`+`Del` twice | delete (or cancel a download in progress) |
+| | `D` | resume a stopped or failed download |
+
+## Downloads
+
+Press `D` on any video, pick a quality, and it downloads in the background; **Account (`3`) >
+Downloads** lists them with their progress, and plays them without any internet. Files are
+plain MP4s in `~/Videos/zerotube/` (your xdg-user-dirs Videos folder), named
+`<title> [<video id>].mp4`, so other players and file managers see them too.
+
+Downloading is slow on the CardputerZero's Wi-Fi, and the player shows **240p** whatever the
+file holds, so 240p (the default) is the size to pick unless you want the file for another
+screen. Downloads run one at a time; quitting the app stops one, and `D` on it later carries on
+where it stopped. When the connection is bad (a list won't load, a video keeps buffering)
+ZeroTube points you to your downloads.
 
 Hold `Esc` to leave the app, as everywhere on the CardputerZero.
 
@@ -52,7 +69,11 @@ only). *Sign out* deletes the file.
 - **The helper** (`/usr/lib/zerotube/zerotube-helper.py`) is one long-lived Python process that
   imports [yt-dlp](https://github.com/yt-dlp/yt-dlp) once and answers JSON lines on
   stdin/stdout: search, feeds, account, resolving a video, thumbnails (into tmpfs, not the SD
-  card), and the sign-in page.
+  card), downloads, and the sign-in page.
+- **Downloads** are yt-dlp with 4 MB ranged requests (the same throttling dodge as the proxy),
+  H.264 + AAC at the chosen height, joined into one MP4 by the system's `ffmpeg`. Partial files
+  wait in `~/Videos/zerotube/.partial`; what the files don't say (channel, quality, unfinished
+  downloads) is in `~/.local/share/zerotube/downloads.json`, with the thumbnails beside it.
 - **A loopback proxy** in the helper feeds FFmpeg. googlevideo throttles a stream fetched in
   one piece to about real time; the proxy turns FFmpeg's reads and seeks into 1 MB range
   requests, which arrive at full speed.

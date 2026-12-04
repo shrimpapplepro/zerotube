@@ -289,6 +289,9 @@ void script_timer_cb(lv_timer_t* timer) {
         else if (a == "ENTER") key = LV_KEY_ENTER;
         else if (a == "ESC") key = LV_KEY_ESC;
         else if (a == "BS") key = LV_KEY_BACKSPACE;
+        else if (a == "CTRLDEL") key = platform::kKeyCtrlDelete;
+        else if (a.size() == 5 && a.compare(1, 4, "DOWN") == 0) platform::notify_key_hold(static_cast<unsigned char>(a[0]), true);
+        else if (a.size() == 3 && a.compare(1, 2, "UP") == 0) platform::notify_key_hold(static_cast<unsigned char>(a[0]), false);
         else if (a == "SPACE") key = ' ';
         else if (!a.empty()) key = static_cast<unsigned char>(a[0]);
         if (key) platform::inject_key(key);
