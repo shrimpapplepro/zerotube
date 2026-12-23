@@ -31,8 +31,10 @@ private:
     static void tick_cb(lv_timer_t* timer);
     bool on_key(uint32_t key);
     void resolve();
+    void open_stream();
     void tick();
     void show_osd();
+    void toast(const char* text);
     void set_status(const char* title, const char* detail, bool spinner);
 
     std::shared_ptr<int> alive_ = std::make_shared<int>(0);
@@ -40,12 +42,12 @@ private:
     lv_timer_t* timer_ = nullptr;
     bool resolved_ = false;
     bool resolving_ = false;
+    bool waiting_ = false;         // for opens_at_: it is resolved, but YouTube does not send it yet
+    uint32_t opens_at_ = 0;
     std::string error_;
     std::string video_url_, audio_url_;
-    int volume_ = 100;
     double last_position_ = 0;
     uint32_t stall_since_ = 0;     // when the picture last moved (or loading began)
-    double stall_position_ = -1;
 
     std::vector<std::uint8_t> frame_pixels_;
     lv_image_dsc_t frame_dsc_{};

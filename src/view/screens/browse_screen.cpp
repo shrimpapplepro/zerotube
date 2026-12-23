@@ -23,6 +23,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
+#include <set>
 
 namespace screen {
 
@@ -120,9 +121,11 @@ struct BrowseState {
     std::string query;
     bool in_search = false;
     ListState lists[kListCount];
+    int requests[kListCount] = {};  // the newest request for each list; older answers are dropped
     int account_feed = -1;  // which of kAccountFeeds is open in the Account tab; -1 = the menu
     int menu_selected = 0;
     // account
+    int account_request = 0;
     bool account_loaded = false;
     bool account_loading = false;
     std::string name, handle, account_error;
@@ -133,11 +136,14 @@ struct BrowseState {
     std::vector<std::string> signin_urls;
     // engine
     std::string engine_step;
-    bool engine_failed = false;
+    bool engine_tried = false;   // set up by itself once in this run
+    std::string engine_error;    // why there is still none, for the page that offers it again
     bool last_signed_in = false;  // what the lists were loaded under
     lv_timer_t* hold_timer = nullptr;
     // downloads
     bool in_downloads = false;  // the Downloads list is open in the Account tab
+    int downloads_run = 0;      // the helper run the list came from: a new one starts over
+    std::set<std::string> deleting;  // progress still on its way for these is ignored
     Picker picker;
     std::string confirm_delete;  // vid that one more X deletes
     std::string flash;           // a short note in the hint line
@@ -193,9 +199,32 @@ std::string format_views(long long views) {
     return out;
 }
 
+// Empties a list; an answer still on its way for it will not fill it again.
+void reset_list(int list) {
+    ++S().requests[list];
+    S().lists[list] = ListState{};
+}
+
+// Another account, or none: what was loaded so far belongs to the old one.
+void reset_account() {
+    auto& s = S();
+    for (int i = 0; i < kListCount; ++i) {
+        if (i != kDownloads) reset_list(i);  // files on the device stay what they are
+    }
+    ++s.account_request;
+    s.account_loading = false;
+    s.account_loaded = false;
+    s.name.clear();
+    s.handle.clear();
+    s.expired = false;
+    s.account_feed = -1;
+    s.menu_selected = 0;
+}
+
 void load_list(int list, const std::string& feed_or_query) {
     auto& s = S();
     auto& l = s.lists[list];
+    const int number = ++s.requests[list];
     l.loading = true;
     l.error.clear();
     l.needs_signin = false;
@@ -208,8 +237,10 @@ void load_list(int list, const std::string& feed_or_query) {
     } else {
         req = {{"cmd", "feed"}, {"feed", feed_or_query}, {"limit", 30}};
     }
-    net::YouTube::instance().request(req, s.owner, [list](const net::YouTube::Json& reply) {
+    net::YouTube::instance().request(req, s.owner, [list, number](const net::YouTube::Json& reply) {
+        if (S().requests[list] != number) return;  // the list is for something else by now
         auto& l = S().lists[list];
+        if (list == kDownloads) S().downloads_run = net::YouTube::instance().run();
         l.loading = false;
         l.loaded = true;
         if (!reply.value("ok", false)) {
@@ -241,15 +272,17 @@ void load_account() {
     auto& s = S();
     if (s.account_loading) return;
     s.account_loading = true;
-    net::YouTube::instance().request({{"cmd", "account"}}, s.owner, [](const net::YouTube::Json& reply) {
+    const int number = ++s.account_request;
+    net::YouTube::instance().request({{"cmd", "account"}}, s.owner, [number](const net::YouTube::Json& reply) {
         auto& s = S();
+        if (s.account_request != number) return;  // signed out, or in as someone else, meanwhile
         s.account_loading = false;
         s.account_loaded = true;
         s.account_error = reply.value("ok", false) ? reply.value("error", "") : reply.value("error", "Failed");
         s.name = reply.value("name", "");
         s.handle = reply.value("handle", "");
         s.expired = reply.value("expired", false);
-        net::YouTube::instance().set_signed_in(reply.value("signed_in", false));
+        if (reply.contains("signed_in")) net::YouTube::instance().set_signed_in(reply.value("signed_in", false));
         net::YouTube::instance().load_avatar(reply.value("avatar", ""));
         notify();
     });
@@ -260,7 +293,8 @@ void ensure_loaded() {
     auto& s = S();
     auto& yt = net::YouTube::instance();
     // Downloads need no engine and no network; the Account menu shows their count.
-    if (s.tab == 2 && !s.lists[kDownloads].loaded && !s.lists[kDownloads].loading) load_list(kDownloads, "");
+    const auto& dl = s.lists[kDownloads];
+    if (s.tab == 2 && !dl.loading && (!dl.loaded || s.downloads_run != yt.run())) load_list(kDownloads, "");
     if (!yt.engine_installed()) return;
     const int list = current_list();
     if (list >= 0 && list != kSearch && list != kDownloads) {
@@ -344,16 +378,16 @@ std::string download_meta(const net::Video& v, uint32_t& color) {
     return out;
 }
 
-void flash(const std::string& text) {
+void flash(const std::string& text, uint32_t ms = 4000) {
     auto& s = S();
     s.flash = text;
-    s.flash_until = lv_tick_get() + 4000;
+    s.flash_until = lv_tick_get() + ms;
     if (s.live) s.live->refresh_hint();
     lv_timer_t* t = lv_timer_create(
         [](lv_timer_t*) {
             if (S().live) S().live->refresh_hint();
         },
-        4050, nullptr);
+        ms + 50, nullptr);
     lv_timer_set_repeat_count(t, 1);
 }
 
@@ -410,6 +444,7 @@ void open_picker(const net::Video& v) {
 // Folds a helper "dl" event into the Downloads list. True when the row set or
 // a row's state changed (the body needs a rebuild), false for progress only.
 bool apply_download(const net::Video& v) {
+    if (S().deleting.count(v.id)) return false;
     auto& l = S().lists[kDownloads];
     if (v.state == "done") flash("Downloaded: " + v.title);
     else if (v.state == "failed") flash("Download failed: " + (v.error.empty() ? std::string("no connection?") : v.error));
@@ -459,6 +494,8 @@ BrowseScreen::BrowseScreen(viewmodel::BaseViewModel& view_model, app::AssetManag
             const std::string vid = ev.value("vid", "");
             if (vid == "@avatar") self->refresh();
             else self->thumbnail_ready(vid);
+        } else if (name == "thumb_dropped") {
+            self->thumbnail_dropped(ev.value("vid", ""));
         } else if (name == "ready") {
             // New cookies (a sender that restarts the helper after uploading)
             // or removed ones: everything loaded under the old state is stale.
@@ -466,18 +503,15 @@ BrowseScreen::BrowseScreen(viewmodel::BaseViewModel& view_model, app::AssetManag
             // sends fresh cookies to the device.
             if (yt.signed_in() != s.last_signed_in || s.expired) {
                 s.last_signed_in = yt.signed_in();
-                s.expired = false;
-                s.account_loaded = false;
-                s.name.clear();
-                s.handle.clear();
-                for (int i = 0; i < kListCount; ++i) {
-                    if (i != kDownloads) s.lists[i] = ListState{};
-                }
-                s.account_feed = -1;
-                s.menu_selected = 0;
+                reset_account();
             }
-            if (!yt.engine_installed() && !yt.engine_busy() && !s.engine_failed) {
-                yt.setup_engine();  // first run: fetch yt-dlp without asking
+            if (!yt.engine_installed() && !yt.engine_busy() && s.engine_error.empty()) {
+                if (!s.engine_tried) {
+                    s.engine_tried = true;
+                    yt.setup_engine();  // first run: fetch yt-dlp without asking
+                } else {  // it was set up and still does not start: do not go round in circles
+                    s.engine_error = yt.engine_problem() + ".\nPress OK to set it up again.";
+                }
             }
             ensure_loaded();
             self->refresh();
@@ -488,21 +522,17 @@ BrowseScreen::BrowseScreen(viewmodel::BaseViewModel& view_model, app::AssetManag
             s.engine_step = ev.value("text", "");
             self->refresh();
         } else if (name == "engine_done") {
-            s.engine_failed = !ev.value("ok", false);
+            s.engine_error = ev.value("ok", false)
+                                 ? ""
+                                 : "Could not download yt-dlp. Check Wi-Fi, then press OK to try again.";
             s.engine_step = ev.value("text", "");
+            if (!yt.ready() || yt.engine_installed()) flash(s.engine_step);  // an update; a first setup has its page
             self->refresh();
         } else if (name == "signed_in") {
             s.signin = false;
-            s.expired = false;
             yt.set_signed_in(true);
             s.last_signed_in = true;
-            s.account_loaded = false;
-            for (int i = 0; i < kListCount; ++i) {
-                if (i == kDownloads) continue;  // files on the device stay what they are
-                s.lists[i].loaded = false;  // everything changes once signed in
-                s.lists[i].items.clear();
-            }
-            s.menu_selected = 0;
+            reset_account();
             ensure_loaded();
             self->refresh();
         }
@@ -663,6 +693,14 @@ void BrowseScreen::set_hint(const std::string& text, bool flash) {
     view::set_label_text_if_changed(hint_, text.c_str());
 }
 
+bool BrowseScreen::show_note(const std::string& text) {
+    auto& s = S();
+    const bool noted = !s.flash.empty() && static_cast<int32_t>(s.flash_until - lv_tick_get()) > 0;
+    if (!s.live || noted || s.typing || s.picker.open || s.signin || !s.confirm_delete.empty()) return false;
+    flash(text, 10000);
+    return true;
+}
+
 void BrowseScreen::update_hint() {
     auto& s = S();
     const char* text;
@@ -689,7 +727,9 @@ void BrowseScreen::update_hint() {
     } else if (s.tab == 2) {
         const auto& yt = net::YouTube::instance();
         static char buf[96];
-        if (yt.engine_installed()) {
+        if (yt.engine_installed() && yt.engine_busy()) {
+            std::snprintf(buf, sizeof(buf), "%s...", s.engine_step.c_str());
+        } else if (yt.engine_installed()) {
             std::snprintf(buf, sizeof(buf), "OK open   U update yt-dlp %s", yt.engine_version().c_str());
         } else {
             std::snprintf(buf, sizeof(buf), "OK install");
@@ -754,8 +794,8 @@ void BrowseScreen::rebuild_body() {
                           true);
         } else {
             build_message(view::ICON_DOWNLOAD, "YouTube engine needed",
-                          s.engine_failed ? "Could not download yt-dlp. Check Wi-Fi, then press OK to try again."
-                                          : "Press OK to download yt-dlp (about 15 MB).");
+                          s.engine_error.empty() ? "Press OK to download yt-dlp (about 15 MB)."
+                                                 : s.engine_error.c_str());
         }
         return;
     }
@@ -925,6 +965,14 @@ void BrowseScreen::thumbnail_ready(const std::string& vid) {
             lv_image_set_src(row.thumb, dsc);
             lv_obj_set_style_bg_opa(row.thumb, LV_OPA_TRANSP, 0);
         }
+    }
+}
+
+void BrowseScreen::thumbnail_dropped(const std::string& vid) {
+    for (auto& row : rows_) {
+        if (row.vid != vid) continue;
+        lv_image_set_src(row.thumb, nullptr);
+        lv_obj_set_style_bg_opa(row.thumb, LV_OPA_COVER, 0);
     }
 }
 
@@ -1318,9 +1366,7 @@ bool BrowseScreen::on_account_key(uint32_t key) {
                 case MenuAction::Feed1:
                 case MenuAction::Feed2: {
                     const int f = static_cast<int>(a);
-                    if (s.account_feed != f) {
-                        s.lists[kAccountList] = ListState{};
-                    }
+                    if (s.account_feed != f) reset_list(kAccountList);
                     s.account_feed = f;
                     load_list(kAccountList, kAccountFeeds[f].feed);
                     return true;
@@ -1332,27 +1378,31 @@ bool BrowseScreen::on_account_key(uint32_t key) {
                         auto& s = S();
                         s.signin_loading = false;
                         s.signin_urls.clear();
+                        if (!s.signin) {  // Esc came first: do not leave the page open
+                            net::YouTube::instance().request({{"cmd", "signin_stop"}}, s.owner, nullptr);
+                            return;
+                        }
                         if (reply.contains("urls")) {
                             for (const auto& u : reply["urls"]) s.signin_urls.push_back(u.get<std::string>());
                         }
-                        if (s.signin_urls.empty()) s.signin = false;
+                        if (s.signin_urls.empty()) {
+                            s.signin = false;
+                            flash("Can't sign in: " + reply.value("error", std::string("no network")));
+                        }
                         notify();
                     });
                     refresh();
                     return true;
                 case MenuAction::SignOut:
-                    yt.request({{"cmd", "signout"}}, s.owner, [](const net::YouTube::Json&) {
-                        auto& s = S();
+                    yt.request({{"cmd", "signout"}}, s.owner, [](const net::YouTube::Json& reply) {
+                        if (!reply.value("ok", false)) {
+                            flash("Couldn't sign out: " + reply.value("error", std::string("?")));
+                            return;
+                        }
                         net::YouTube::instance().set_signed_in(false);
                         net::YouTube::instance().load_avatar("");
                         S().last_signed_in = false;
-                        s.account_loaded = false;
-                        s.name.clear();
-                        s.handle.clear();
-                        for (int i = 0; i < kListCount; ++i) {
-                            if (i != kDownloads) s.lists[i] = ListState{};
-                        }
-                        s.menu_selected = 0;
+                        reset_account();
                         notify();
                     });
                     return true;
@@ -1363,7 +1413,7 @@ bool BrowseScreen::on_account_key(uint32_t key) {
                     else refresh();
                     return true;
                 case MenuAction::Engine:
-                    s.engine_failed = false;
+                    s.engine_error.clear();
                     yt.setup_engine();
                     refresh();
                     return true;
@@ -1420,7 +1470,7 @@ bool BrowseScreen::on_key(uint32_t key) {
 
     if (!yt.engine_installed() && s.tab != 2) {
         if (key == LV_KEY_ENTER && !yt.engine_busy() && yt.ready()) {
-            s.engine_failed = false;
+            s.engine_error.clear();
             yt.setup_engine();
             refresh();
         }
@@ -1542,9 +1592,13 @@ bool BrowseScreen::on_downloads_key(uint32_t key) {
                 update_hint();
                 return true;
             }
+            s.deleting.insert(v.id);
             net::YouTube::instance().request({{"cmd", "dl_delete"}, {"vid", v.id}}, s.owner,
-                                             [](const net::YouTube::Json& reply) {
-                if (!reply.value("ok", false)) flash("Couldn't delete: " + reply.value("error", std::string("?")));
+                                             [vid = v.id](const net::YouTube::Json& reply) {
+                S().deleting.erase(vid);
+                if (reply.value("ok", false)) return;
+                flash("Couldn't delete: " + reply.value("error", std::string("?")));
+                load_list(kDownloads, "");  // it is still there
             });
             l.items.erase(l.items.begin() + l.selected);
             l.selected = std::max(0, std::min(l.selected, static_cast<int>(l.items.size()) - 1));

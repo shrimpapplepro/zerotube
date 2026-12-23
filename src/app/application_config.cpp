@@ -99,6 +99,11 @@ bool load_application_config(const std::string& path,
                 error = "invalid dark_mode value at line " + std::to_string(line_number);
                 return false;
             }
+        } else if (section == "application" && key == "update_check") {
+            if (!parse_bool(line.substr(separator + 1), config.update_check)) {
+                error = "invalid update_check value at line " + std::to_string(line_number);
+                return false;
+            }
         }
     }
 

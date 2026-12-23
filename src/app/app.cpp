@@ -8,6 +8,7 @@
 
 #include "application_config.h"
 #include "asset_manager.h"
+#include "browse_screen.h"
 #include "logger.h"
 #include "linux_input.h"
 #include "esc_exit_hint.h"
@@ -15,6 +16,7 @@
 #include "base_viewmodel.h"
 #include "theme.h"
 #include "screenshot_service.h"
+#include "store_update.h"
 #include "youtube_service.h"
 
 #include <csignal>
@@ -330,24 +332,20 @@ int Application::run() {
 
     viewmodel::BaseViewModel view_model;
     const std::string user_config_path = writable_config_path();
-    std::string loaded_config_path = APP_CONFIG_FILE;
-    if (user_config_path != APP_CONFIG_FILE) {
-        std::error_code filesystem_error;
-        if (std::filesystem::is_regular_file(user_config_path, filesystem_error)) {
-            loaded_config_path = user_config_path;
-        }
-    }
-
+    // The user's file goes on top of the packaged one, so it only needs the lines they change.
     ApplicationConfig config;
-    std::string config_error;
-    if (load_application_config(loaded_config_path, config, config_error)) {
-        view_model.set_dark_mode(config.dark_mode);
-        LOG_INFO("loaded config: {} (dark_mode={})",
-                 loaded_config_path,
-                 config.dark_mode ? "yes" : "no");
-    } else {
-        LOG_WARN("failed to load config {}: {}; using defaults", loaded_config_path, config_error);
+    for (const auto& path : {std::string(APP_CONFIG_FILE), user_config_path}) {
+        std::error_code filesystem_error;
+        std::string config_error;
+        if (!std::filesystem::is_regular_file(path, filesystem_error)) continue;
+        if (load_application_config(path, config, config_error)) {
+            LOG_INFO("loaded config: {}", path);
+        } else {
+            LOG_WARN("failed to load config {}: {}", path, config_error);
+        }
+        if (path == user_config_path) break;  // the same file in the simulator
     }
+    view_model.set_dark_mode(config.dark_mode);
 
 #if USE_DESKTOP
     DesktopSimulatorFrame simulator_frame(assets);
@@ -394,6 +392,11 @@ int Application::run() {
     auto* dark_mode_observer = lv_subject_add_observer(view_model.dark_mode_subject(),
                                                         persist_dark_mode_observer,
                                                         &dark_mode_persistence);
+
+    StoreUpdate store_update({"ZeroTube", "zerotube", APP_VERSION,
+                              (std::filesystem::path(user_config_path).parent_path() / "update.state").string(),
+                              screen::BrowseScreen::show_note});
+    if (config.update_check) store_update.start();
 
     bool running = true;
     auto* quit_observer = lv_subject_add_observer(view_model.quit_requested_subject(),

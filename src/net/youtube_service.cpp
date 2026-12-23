@@ -21,7 +21,9 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <cerrno>
 #include <csignal>
+#include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <thread>
@@ -75,22 +77,44 @@ std::string python_path() {
     return "python3";  // the helper still starts and reports the engine missing
 }
 
+// A pipe no child inherits by accident: the helper would never see the end of
+// its input while another child (the engine setup) holds a copy of our end.
+bool open_pipe(int fds[2]) {
+#ifdef __linux__
+    return pipe2(fds, O_CLOEXEC) == 0;
+#else
+    if (pipe(fds) != 0) return false;
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    return true;
+#endif
+}
+
+// Waits for a child to end; true when it did so by itself with exit code 0.
+bool wait_ok(pid_t pid) {
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return false;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 // Runs argv with stdin/stdout piped (either may be null to skip). Returns pid.
 pid_t spawn(const std::vector<std::string>& args, int* to_child, int* from_child) {
     int in_pipe[2] = {-1, -1};
     int out_pipe[2] = {-1, -1};
-    if (to_child && pipe(in_pipe) != 0) return -1;
-    if (from_child && pipe(out_pipe) != 0) return -1;
+    if (to_child && !open_pipe(in_pipe)) return -1;
+    if (from_child && !open_pipe(out_pipe)) {
+        if (to_child) {
+            close(in_pipe[0]);
+            close(in_pipe[1]);
+        }
+        return -1;
+    }
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
-    if (to_child) {
-        posix_spawn_file_actions_adddup2(&actions, in_pipe[0], STDIN_FILENO);
-        posix_spawn_file_actions_addclose(&actions, in_pipe[1]);
-    }
-    if (from_child) {
-        posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDOUT_FILENO);
-        posix_spawn_file_actions_addclose(&actions, out_pipe[0]);
-    }
+    if (to_child) posix_spawn_file_actions_adddup2(&actions, in_pipe[0], STDIN_FILENO);
+    if (from_child) posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDOUT_FILENO);
     std::vector<char*> argv;
     for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
     argv.push_back(nullptr);
@@ -194,6 +218,9 @@ struct YouTube::Impl {
     std::unique_ptr<Thumb> avatar;
     lv_timer_t* timer = nullptr;
     int failed_starts = 0;  // helper exits before "ready", in a row
+    std::set<std::string> downloading;  // a restart now would cut these off
+    bool playing = false;               // ... and the video on screen
+    bool restart_due = false;           // for a new engine, once neither is going on
 
     // decoder thread
     std::mutex decode_mutex;
@@ -216,7 +243,8 @@ struct YouTube::Impl {
         std::size_t left = line.size();
         while (left > 0) {
             const ssize_t n = ::write(to_helper, p, left);
-            if (n <= 0) return;
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return;  // it died: _helper_exit answers what was asked
             p += n;
             left -= static_cast<std::size_t>(n);
         }
@@ -264,6 +292,10 @@ void YouTube::timer_cb(lv_timer_t* timer) {
 void YouTube::start() {
     auto& d = *impl_;
     if (d.pid > 0) return;
+    // Writing to a helper that just died must be an error here, not the end of
+    // the app; and its exit must stay readable. Both could be inherited otherwise.
+    std::signal(SIGPIPE, SIG_IGN);
+    std::signal(SIGCHLD, SIG_DFL);
     d.stopping = false;
     if (!d.timer) {
 #if USE_DESKTOP
@@ -303,8 +335,7 @@ void YouTube::start() {
             if (!j.is_discarded()) impl->post(std::move(j));
         }
         if (f) std::fclose(f);
-        int status = 0;
-        waitpid(pid, &status, 0);
+        wait_ok(pid);
         if (!impl->stopping) impl->post(Json{{"ev", "_helper_exit"}, {"pid", pid}});
     }).detach();
 }
@@ -337,6 +368,10 @@ void YouTube::request(Json req, Owner owner, Reply reply) {
     const int id = d.next_id++;
     req["id"] = id;
     d.pending[id] = {std::move(owner), std::move(reply)};
+    if (ready_ && d.to_helper < 0) {  // it does not start: an answer, not a spinner forever
+        d.post(Json{{"id", id}, {"ok", false}, {"error", import_error_}});
+        return;
+    }
     if (!ready_) {
         d.unsent.push_back(std::move(req));
         return;
@@ -377,7 +412,44 @@ void YouTube::pump() {
         std::lock_guard<std::mutex> lock(d.inbox_mutex);
         batch.swap(d.inbox);
     }
-    for (auto& j : batch) handle(j);
+    for (auto& j : batch) {
+        try {
+            handle(j);
+        } catch (const Json::exception& e) {
+            LOG_ERROR("event from the helper: {}", e.what());
+        }
+    }
+}
+
+void YouTube::fail_pending(const char* error) {
+    auto pending = std::move(impl_->pending);
+    impl_->pending.clear();
+    impl_->unsent.clear();
+    for (auto& [id, entry] : pending) {
+        if (!entry.first.expired() && entry.second) entry.second(Json{{"id", id}, {"ok", false}, {"error", error}});
+    }
+}
+
+void YouTube::restart_when_idle() {
+    auto& d = *impl_;
+    if (!d.restart_due || d.playing || !d.downloading.empty() || !d.pending.empty()) return;
+    d.restart_due = false;
+    LOG_INFO("restarting the helper for the new yt-dlp");
+    if (d.pid > 0) {
+        kill(d.pid, SIGTERM);
+        d.pid = -1;
+    }
+    if (d.to_helper >= 0) {
+        close(d.to_helper);
+        d.to_helper = -1;
+    }
+    ready_ = false;
+    start();
+}
+
+void YouTube::set_playing(bool playing) {
+    impl_->playing = playing;
+    restart_when_idle();
 }
 
 void YouTube::handle(const Json& j) {
@@ -388,17 +460,27 @@ void YouTube::handle(const Json& j) {
         if (it == d.pending.end()) return;
         auto entry = std::move(it->second);
         d.pending.erase(it);
-        if (!entry.first.expired() && entry.second) entry.second(j);
+        if (!entry.first.expired() && entry.second) {
+            try {
+                entry.second(j);
+            } catch (const Json::exception& e) {  // a value of another type than expected
+                LOG_ERROR("answer from the helper: {}", e.what());
+                entry.second(Json{{"id", id}, {"ok", false}, {"error", "Unexpected answer from YouTube"}});
+            }
+        }
+        restart_when_idle();
         return;
     }
     const std::string ev = j.value("ev", "");
     if (ev == "ready") {
         ready_ = true;
+        ++run_;
         d.failed_starts = 0;
         engine_ = j.value("engine", "");
         import_error_ = j.value("import_error", "");
         signed_in_ = j.value("signed_in", false);
         LOG_INFO("helper ready: yt-dlp '{}' {}", engine_, import_error_);
+        d.downloading.clear();
         for (auto& req : d.unsent) d.write_line(req);
         d.unsent.clear();
         // Thumbnails asked for before the helper was up.
@@ -412,6 +494,14 @@ void YouTube::handle(const Json& j) {
         std::lock_guard<std::mutex> lock(d.decode_mutex);
         d.decode_queue.emplace_back(j.value("vid", ""), j.value("path", ""));
         d.decode_cv.notify_one();
+    } else if (ev == "thumb_failed") {
+        d.thumbs_wanted.erase(j.value("vid", ""));  // the next look at the list asks again
+    } else if (ev == "dl") {
+        const Video v = parse_video(j.value("item", Json::object()));
+        if (v.state == "queued" || v.state == "downloading" || v.state == "saving") d.downloading.insert(v.id);
+        else d.downloading.erase(v.id);
+        emit(j);
+        restart_when_idle();
     } else if (ev == "_decoded") {
         const std::string vid = j.value("vid", "");
         if (!j.value("ok", false)) {
@@ -437,7 +527,9 @@ void YouTube::handle(const Json& j) {
                     if (it->second->used < oldest->second->used) oldest = it;
                 }
                 if (d.use_counter - oldest->second->used < 120) break;
-                d.thumbs.erase(oldest);
+                const std::string gone = oldest->first;
+                emit(Json{{"ev", "thumb_dropped"}, {"vid", gone}});  // a long list may show it
+                d.thumbs.erase(gone);
             }
         }
         emit(Json{{"ev", "thumb_ready"}, {"vid", vid}});
@@ -452,13 +544,7 @@ void YouTube::handle(const Json& j) {
         const bool ready_was = ready_;
         ready_ = false;
         // Fail what was in flight rather than leave spinners up.
-        auto pending = std::move(d.pending);
-        d.pending.clear();
-        for (auto& [id, entry] : pending) {
-            if (!entry.first.expired() && entry.second) {
-                entry.second(Json{{"id", id}, {"ok", false}, {"error", "YouTube helper stopped"}});
-            }
-        }
+        fail_pending("YouTube helper stopped");
         // A helper that dies before it is even ready (missing script, broken
         // Python) would otherwise respawn in a tight loop: back off, and after
         // three tries tell the UI instead.
@@ -478,22 +564,18 @@ void YouTube::handle(const Json& j) {
             ready_was ? 500 : 2000, this);
         lv_timer_set_repeat_count(retry, 1);
     } else if (ev == "engine_step" || ev == "engine_done") {
+        Json event = j;
         if (ev == "engine_done") {
             engine_busy_ = false;
-            // Restart the helper so it imports the new yt-dlp.
-            if (d.pid > 0) {
-                const pid_t old = d.pid;
-                d.pid = -1;
-                if (d.to_helper >= 0) {
-                    close(d.to_helper);
-                    d.to_helper = -1;
-                }
-                kill(old, SIGTERM);
-            }
-            ready_ = false;
-            start();
+            // A new yt-dlp is only used after a restart. Its version is the
+            // last thing the setup says ("yt-dlp 2026.11.23 ready"); if that is
+            // the one in use, the helper stays as it is.
+            const bool same = engine_installed() && j.value("text", "") == "yt-dlp " + engine_ + " ready";
+            if (same) event["text"] = "yt-dlp is up to date (" + engine_ + ")";
+            else if (j.value("ok", false)) d.restart_due = true;
+            restart_when_idle();
         }
-        emit(j);
+        emit(event);
     } else {
         emit(j);
     }
@@ -523,9 +605,7 @@ void YouTube::setup_engine() {
             }
         }
         if (f) std::fclose(f);
-        int status = 0;
-        waitpid(pid, &status, 0);
-        const bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        const bool ok = wait_ok(pid);
         impl->post(Json{{"ev", "engine_done"}, {"ok", ok}, {"text", ok ? last : "Setup failed (no internet?)"}});
     }).detach();
 }

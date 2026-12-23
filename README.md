@@ -60,6 +60,19 @@ sign-in expires: [docs/sign-in.md](docs/sign-in.md).**
 The cookies are kept in `~/.config/zerotube/cookies.txt` (mode 0600, YouTube and Google lines
 only). *Sign out* deletes the file.
 
+## Updates
+
+New versions come through the CardputerZero's Store. ZeroTube looks at the store's public file list
+on GitHub once a day at most and says so in the bottom line when there is a newer one; it sends
+nothing about you. To turn that off, put this in `~/.config/zerotube/zerotube.conf`:
+
+```ini
+[application]
+update_check=no
+```
+
+yt-dlp is separate: `U` on the Account tab updates it.
+
 ## How it works
 
 - **The app** (C++, LVGL 9.5, built on the CardputerZero Template) draws the UI

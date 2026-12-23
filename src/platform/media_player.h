@@ -52,7 +52,9 @@ struct MediaStatus {
     std::string error;
     double position = 0;  // seconds
     double duration = 0;  // 0 when unknown (a live stream)
+    bool seekable = true;  // false for a live stream
     bool seeking = false;
+    bool buffering = false;  // playing, but the network is behind: the clock stands still
     int volume = 100;     // percent, 0..150
 
     // Filled once open succeeds.

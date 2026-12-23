@@ -387,6 +387,12 @@ std::string track_label(const AVStream* st, int ordinal) {
     return label + " (" + detail + ")";
 }
 
+constexpr const char* kLost = "Connection lost";
+
+bool is_http(const std::string& location) {
+    return location.rfind("http", 0) == 0;
+}
+
 // One opened input: a local path or a URL (the helper's loopback proxy).
 struct Input {
     AVFormatContext* ic = nullptr;
@@ -399,11 +405,14 @@ struct Input {
         ic = avformat_alloc_context();
         ic->interrupt_callback = interrupt;
         AVDictionary* opts = nullptr;
-        if (location.rfind("http", 0) == 0) {
-            // The proxy is on loopback; a stall means the helper died, so give
-            // up instead of hanging the player.
-            av_dict_set(&opts, "rw_timeout", "30000000", 0);
+        const bool http = is_http(location);
+        if (http) {
+            // The helper's proxy (on loopback) keeps trying for as long as this
+            // waits, so two minutes without Wi-Fi are only a long pause. It
+            // hangs up when YouTube refuses, or when the helper dies.
+            av_dict_set(&opts, "rw_timeout", "120000000", 0);
             av_dict_set(&opts, "reconnect", "1", 0);
+            av_dict_set(&opts, "reconnect_delay_max", "7", 0);
             av_dict_set(&opts, "seekable", "1", 0);
         }
         const int r = avformat_open_input(&ic, location.c_str(), nullptr, &opts);
@@ -412,6 +421,11 @@ struct Input {
             char text[128];
             av_strerror(r, text, sizeof(text));
             error = std::string("Cannot open: ") + text;
+            if (http && r == AVERROR_HTTP_SERVER_ERROR) {
+                error = "YouTube refused to send this video.\nA newer yt-dlp may help: Account (3), then U";
+            } else if (http) {
+                error = kLost;
+            }
             ic = nullptr;  // avformat_open_input freed it
             return false;
         }
@@ -445,6 +459,7 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
     // control
     std::atomic<bool> paused{false};
     std::mutex control_mutex;
+    std::atomic<bool> request{false};  // something below is waiting for the demuxer
     bool seek_requested = false;
     double seek_target = 0;
     int audio_switch_to = -1;  // stream index, -1 none pending
@@ -458,6 +473,7 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
     std::mutex clock_mutex;
     double clock_pts = NAN;
     double clock_time = 0;
+    std::atomic<bool> held{false};  // it stands still: nothing left to play, the network is behind
     double start_offset = 0;
 
     // FFmpeg
@@ -471,6 +487,7 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
     AVCodecContext* sdec = nullptr;
     PacketQueue vq, aq;
     std::atomic<bool> demux_eof{false};
+    std::atomic<bool> lost{false};  // reading stopped because the connection did
     std::atomic<bool> video_done{true};
     std::atomic<bool> audio_done{true};
     std::atomic<bool> audio_started{false};
@@ -496,11 +513,12 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
     }
 
     // ---- clock ----
+    double clock_now() const {  // with clock_mutex held; NaN until there is something to play
+        return paused || held ? clock_pts : clock_pts + (now_s() - clock_time);
+    }
     double clock_get() {
         std::lock_guard<std::mutex> lock(clock_mutex);
-        if (std::isnan(clock_pts)) return NAN;
-        if (paused) return clock_pts;
-        return clock_pts + (now_s() - clock_time);
+        return clock_now();
     }
     void clock_set(double pts, bool force = false) {
         std::lock_guard<std::mutex> lock(clock_mutex);
@@ -510,14 +528,36 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
     }
     void set_paused(bool pause) {
         std::lock_guard<std::mutex> lock(clock_mutex);
-        if (pause == paused) return;
-        if (pause) {
-            if (!std::isnan(clock_pts)) clock_pts = clock_pts + (now_s() - clock_time);
-            paused = true;
-        } else {
-            clock_time = now_s();
-            paused = false;
-        }
+        clock_pts = clock_now();
+        clock_time = now_s();
+        paused = pause;
+    }
+    void hold_clock(bool hold) {
+        std::lock_guard<std::mutex> lock(clock_mutex);
+        if (hold == held) return;
+        clock_pts = clock_now();
+        clock_time = now_s();
+        held = hold;
+    }
+    // Out of pictures and of sound, with more to come.
+    bool starved() {
+        if (vq.count() > 0 || aq.count() > 0) return false;
+        return (vstream >= 0 && !demux_eof) || (astream >= 0 && !(ainput.ic ? audio_eof : demux_eof));
+    }
+
+    // ---- sleeping ----
+    // Until `wake` or the end of playback, for `ms` at most. Whoever changes
+    // what a thread waits for calls poke() afterwards.
+    std::mutex nap_mutex;
+    std::condition_variable nap_cv;
+    template <typename Wake>
+    void nap(int ms, Wake wake) {
+        std::unique_lock<std::mutex> lock(nap_mutex);
+        nap_cv.wait_for(lock, std::chrono::milliseconds(ms), [&] { return abort || wake(); });
+    }
+    void poke() {
+        { std::lock_guard<std::mutex> lock(nap_mutex); }
+        nap_cv.notify_all();
     }
 
     void fail(const std::string& message) {
@@ -584,18 +624,20 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
             return;
         }
         AVFormatContext* ic = input.ic;
+        if (ic->pb) reader.size = avio_size(ic->pb);
         if (avformat_find_stream_info(ic, nullptr) < 0) {
-            fail("Not a media file FFmpeg can read");
+            fail(is_http(location) ? kLost : "Not a media file FFmpeg can read");
             return;
         }
         if (abort) return;
         AVFormatContext* aic = nullptr;
         if (!audio_location.empty()) {
             if (!ainput.open(audio_location, interrupt, error) || avformat_find_stream_info(ainput.ic, nullptr) < 0) {
-                fail(error.empty() ? "Cannot read the audio stream" : error);
+                fail(error.empty() ? kLost : error);
                 return;
             }
             aic = ainput.ic;
+            if (aic->pb) audio_reader.size = avio_size(aic->pb);
             if (abort) return;
         }
 
@@ -611,6 +653,7 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
         MediaStatus info;
         info.state = MediaStatus::State::Playing;
         info.duration = ic->duration > 0 ? static_cast<double>(ic->duration) / AV_TIME_BASE : 0;
+        info.seekable = !(ic->ctx_flags & AVFMTCTX_UNSEEKABLE);  // not a live stream
         if (aic && aic->duration > 0) info.duration = std::max(info.duration, static_cast<double>(aic->duration) / AV_TIME_BASE);
         info.container = ic->iformat && ic->iformat->name ? ic->iformat->name : "";
         info.title = dict(ic->metadata, "title");
@@ -755,6 +798,7 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
             std::lock_guard<std::mutex> lock(control_mutex);
             seek_requested = true;
             seek_target = start_at;
+            request = true;
         }
 
         auto self = shared_from_this();
@@ -768,7 +812,6 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
         }
 
         AVPacket* pkt = av_packet_alloc();
-        int read_errors = 0;
         while (!abort) {
             handle_requests(ic);
 
@@ -777,7 +820,9 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
             const bool full = vq.bytes() + aq.bytes() > kMaxQueueBytes || (video_full && audio_full) ||
                               (aic && video_full && aq.count() > 150);
             if (full) {
-                sleep_ms(10);
+                // Seconds of it are waiting: no hurry, and none at all when paused.
+                const bool was_paused = paused;
+                nap(was_paused ? 500 : 50, [&] { return request || paused != was_paused; });
                 continue;
             }
             if (aic && !audio_eof && aq.count() <= 150) {
@@ -785,13 +830,12 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
                 // audio queue has room, ahead of the video.
                 const int ar = av_read_frame(aic, pkt);
                 if (ar < 0) {
-                    if (ar == AVERROR_EOF || avio_feof(aic->pb)) {
+                    if (ended(aic, ar, audio_reader)) {
                         audio_eof = true;
                         if (demux_eof) aq.set_eof(true);
-                    } else {
-                        sleep_ms(20);
                     }
                 } else {
+                    audio_reader.got(aic, pkt);
                     if (kAudioInputBase + pkt->stream_index == astream) {
                         pkt->stream_index += kAudioInputBase;
                         aq.put(av_packet_clone(pkt), serial);
@@ -808,21 +852,19 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
             }
             if (demux_eof) {
                 if (aic && audio_eof) aq.set_eof(true);
-                sleep_ms(20);
+                nap(aic && !audio_eof ? 20 : 500, [&] { return request.load(); });
                 continue;
             }
             const int r = av_read_frame(ic, pkt);
             if (r < 0) {
-                if (r == AVERROR_EOF || avio_feof(ic->pb) || ++read_errors > 20) {
+                if (ended(ic, r, reader)) {
                     demux_eof = true;
                     vq.set_eof(true);
                     if (!aic || audio_eof) aq.set_eof(true);
-                } else {
-                    sleep_ms(20);
                 }
                 continue;
             }
-            read_errors = 0;
+            reader.got(ic, pkt);
             const int index = pkt->stream_index;
             const AVStream* s = ic->streams[index];
             if (index == vstream) {
@@ -839,6 +881,45 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
         aq.abort();
     }
 
+    // How far an input has been read. Demuxer thread only.
+    struct Reader {
+        std::int64_t size = 0;  // bytes; noted at the start, as a refused request changes FFmpeg's idea of it
+        double seconds = 0;     // from the start of the video
+        int errors = 0;         // in a row
+
+        void got(const AVFormatContext* c, const AVPacket* pkt) {
+            errors = 0;
+            if (pkt->dts == AV_NOPTS_VALUE) return;
+            seconds = pkt->dts * av_q2d(c->streams[pkt->stream_index]->time_base);
+            if (c->start_time != AV_NOPTS_VALUE) seconds -= static_cast<double>(c->start_time) / AV_TIME_BASE;
+        }
+        // FFmpeg calls a connection it could not get back "end of file" too:
+        // look at what is missing.
+        bool cut_short(AVFormatContext* c) const {
+            if (!c->pb || c->duration <= 0) return false;
+            return seconds + 3 < static_cast<double>(c->duration) / AV_TIME_BASE && avio_tell(c->pb) + 65536 < size;
+        }
+    };
+    Reader reader, audio_reader;
+
+    // Whether a failed read was the last one: at the end, or with the
+    // connection gone (then `lost`: what is there still plays, but it does not
+    // count as the end). Anything else is worth another try.
+    bool ended(AVFormatContext* c, int result, Reader& from) {
+        const bool streaming = is_http(location);
+        const bool broken = streaming && ((c->pb && c->pb->error < 0) || from.cut_short(c));
+        if (result != AVERROR_EOF && !broken && ++from.errors <= 20) {
+            nap(streaming ? 500 : 20, [] { return false; });
+            return false;
+        }
+        if (broken || (streaming && result != AVERROR_EOF)) {
+            lost = demux_eof = audio_eof = true;  // no sound without the picture, nor the other way round
+            vq.set_eof(true);
+            aq.set_eof(true);
+        }
+        return true;
+    }
+
     const AVStream* stream_at(int index) const {
         if (index >= kAudioInputBase) return ainput.ic->streams[index - kAudioInputBase];
         return input.ic->streams[index];
@@ -850,12 +931,14 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
     }
 
     void handle_requests(AVFormatContext* ic) {
+        if (!request) return;
         bool do_seek = false;
         double target = 0;
         int switch_to = -1;
         int sub_to = INT_MIN;
         {
             std::lock_guard<std::mutex> lock(control_mutex);
+            request = false;
             sub_to = subtitle_switch_to;
             subtitle_switch_to = INT_MIN;
             if (sub_to != INT_MIN) {
@@ -886,6 +969,11 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
         }
         const double pts = target + start_offset;
         const auto ts = static_cast<std::int64_t>(pts * AV_TIME_BASE);
+        lost = false;
+        for (AVFormatContext* c : {ic, ainput.ic}) {
+            if (c && c->pb) c->pb->error = 0;  // it sticks otherwise
+        }
+        reader.seconds = audio_reader.seconds = target;
         // Land on the keyframe at or before the target, then decode forward to it.
         if (avformat_seek_file(ic, -1, INT64_MIN, ts, ts, 0) < 0) {
             avformat_seek_file(ic, -1, INT64_MIN, ts, INT64_MAX, AVSEEK_FLAG_ANY);
@@ -912,6 +1000,7 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
             // The audio thread re-anchors the clock on its first write.
             audio_started = false;
         }
+        poke();
     }
 
     double position_now() {
@@ -1070,7 +1159,8 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
                 }
                 const double ahead = pts - c;
                 if (ahead <= 0.004) break;
-                sleep_ms(static_cast<int>(std::clamp(ahead * 1000.0, 1.0, 20.0)));
+                if (paused) nap(500, [&] { return !paused || current != serial; });
+                else sleep_ms(static_cast<int>(std::clamp(ahead * 1000.0, 1.0, 20.0)));
             }
             const double late = clock_get() - pts;
             ++window;
@@ -1104,15 +1194,19 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
 
         while (!abort) {
             QueuedPacket p;
-            const int r = vq.get(p, 30);
+            const int r = vq.get(p, drained ? 500 : 30);
             if (r < 0) break;
+            hold_clock(r == 0 && starved());
             if (r == 0) {
-                if (!drained && vq.eof_and_empty() && current == serial) {
-                    // End of file: flush out the decoder's last frames.
-                    avcodec_send_packet(vdec, nullptr);
-                    while (!abort && avcodec_receive_frame(vdec, f) == 0) {
-                        handle_frame(f);
-                        av_frame_unref(f);
+                if (!video_done && vq.eof_and_empty()) {
+                    // End of file: flush out the decoder's last frames (none
+                    // when the last seek brought nothing).
+                    if (current == serial && !drained) {
+                        avcodec_send_packet(vdec, nullptr);
+                        while (!abort && avcodec_receive_frame(vdec, f) == 0) {
+                            handle_frame(f);
+                            av_frame_unref(f);
+                        }
                     }
                     drained = true;
                     video_done = true;
@@ -1144,12 +1238,21 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
     // ---- audio thread ----
     void run_audio() {
         auto self = shared_from_this();
-        auto local = make_audio_out();
-        std::string error;
-        if (!local->open(error)) {
-            local = std::make_unique<NullOut>();  // keep the clock honest, silently
-        }
-        auto out = std::move(local);
+        // The sound card, or silence at the same pace so the clock stays honest.
+        // Back to the card when it is there (again): the sound server may start
+        // late, or restart.
+        std::unique_ptr<AudioOut> out;
+        bool silent = false;
+        double look_again = 0;
+        auto open_out = [&] {
+            auto card = make_audio_out();
+            std::string error;
+            silent = !card->open(error);
+            if (silent) out = std::make_unique<NullOut>();
+            else out = std::move(card);
+            look_again = now_s() + 3;
+        };
+        open_out();
         AVCodecContext* adec = nullptr;
         int adec_stream = -1;
         SwrContext* swr = nullptr;
@@ -1217,9 +1320,13 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
                 }
             }
             // Paused: hold this chunk until resumed (or dropped by a seek).
-            while (paused && !abort && current == serial) sleep_ms(10);
+            while (paused && !abort && current == serial) nap(500, [&] { return !paused || current != serial; });
             if (abort || current != serial) return;
-            out->write(pcm.data(), frames);
+            if (silent && now_s() > look_again) open_out();
+            if (!out->write(pcm.data(), frames)) {
+                open_out();
+                out->write(pcm.data(), frames);
+            }
             if (!std::isnan(pts) && current == serial) {
                 clock_set(pts + dur - out->latency());
                 if (!audio_started) {
@@ -1232,14 +1339,17 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
 
         while (!abort) {
             QueuedPacket p;
-            const int r = aq.get(p, 30);
+            const int r = aq.get(p, drained ? 500 : 30);
             if (r < 0) break;
+            hold_clock(r == 0 && starved());
             if (r == 0) {
-                if (!drained && adec && aq.eof_and_empty() && current == serial) {
-                    avcodec_send_packet(adec, nullptr);
-                    while (!abort && avcodec_receive_frame(adec, f) == 0) {
-                        handle_frame(f);
-                        av_frame_unref(f);
+                if (!audio_done && aq.eof_and_empty()) {
+                    if (current == serial && !drained && adec) {
+                        avcodec_send_packet(adec, nullptr);
+                        while (!abort && avcodec_receive_frame(adec, f) == 0) {
+                            handle_frame(f);
+                            av_frame_unref(f);
+                        }
                     }
                     drained = true;
                     audio_done = true;
@@ -1313,6 +1423,7 @@ void MediaPlayer::stop() {
     impl_->abort = true;
     impl_->vq.abort();
     impl_->aq.abort();
+    impl_->poke();
     impl_.reset();
 }
 
@@ -1324,6 +1435,7 @@ void MediaPlayer::toggle_pause() {
 void MediaPlayer::set_paused(bool paused) {
     if (!impl_) return;
     impl_->set_paused(paused);
+    impl_->poke();
 }
 
 void MediaPlayer::seek_by(double seconds) {
@@ -1343,12 +1455,17 @@ void MediaPlayer::seek_to(double seconds) {
         std::lock_guard<std::mutex> lock(impl_->status_mutex);
         duration = impl_->st.duration;
         if (impl_->st.state == MediaStatus::State::Opening || impl_->st.state == MediaStatus::State::Error) return;
+        if (!impl_->st.seekable) return;
     }
     if (duration > 0) seconds = std::min(seconds, std::max(0.0, duration - 0.5));
     seconds = std::max(0.0, seconds);
-    std::lock_guard<std::mutex> lock(impl_->control_mutex);
-    impl_->seek_requested = true;
-    impl_->seek_target = seconds;
+    {
+        std::lock_guard<std::mutex> lock(impl_->control_mutex);
+        impl_->seek_requested = true;
+        impl_->seek_target = seconds;
+        impl_->request = true;
+    }
+    impl_->poke();
 }
 
 void MediaPlayer::set_volume(int percent) {
@@ -1364,6 +1481,7 @@ void MediaPlayer::cycle_audio_track() {
     st.audio_track = (st.audio_track + 1) % static_cast<int>(st.audio_tracks.size());
     std::lock_guard<std::mutex> control(impl_->control_mutex);
     impl_->audio_switch_to = st.audio_tracks[static_cast<std::size_t>(st.audio_track)].stream;
+    impl_->request = true;
 }
 
 void MediaPlayer::cycle_subtitle() {
@@ -1379,6 +1497,7 @@ void MediaPlayer::cycle_subtitle() {
     // The demuxer owns the subtitle decoder; it swaps it between reads.
     std::lock_guard<std::mutex> control(impl_->control_mutex);
     impl_->subtitle_switch_to = choice;
+    impl_->request = true;
 }
 
 MediaStatus MediaPlayer::status() const {
@@ -1396,7 +1515,11 @@ MediaStatus MediaPlayer::status() const {
         if (out.duration > 0) out.position = std::min(out.position, out.duration);
         const bool done = impl_->demux_eof && (impl_->vstream < 0 || impl_->video_done) &&
                           (impl_->astream < 0 || impl_->audio_done);
-        if (done && !out.seeking) {
+        out.buffering = impl_->held && !impl_->paused;
+        if (done && impl_->lost) {
+            out.state = MediaStatus::State::Error;
+            out.error = kLost;
+        } else if (done && !out.seeking) {
             out.state = MediaStatus::State::Ended;
             if (out.duration > 0 && !impl_->is_image_) out.position = out.duration;
         } else {

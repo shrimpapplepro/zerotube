@@ -60,23 +60,29 @@ public:
 
     // Helper state from its "ready" line.
     bool ready() const { return ready_; }
+    int run() const { return run_; }  // counts the helper's starts
     bool engine_installed() const { return ready_ && import_error_.empty(); }
     const std::string& engine_version() const { return engine_; }
+    const std::string& engine_problem() const { return import_error_; }
     bool signed_in() const { return signed_in_; }
 
     // Sends {"cmd": ..., ...}; `reply` gets the whole reply object ("ok",
     // "error", payload). Queued until the helper is ready.
     void request(Json req, Owner owner, Reply reply);
 
-    // Events with no request: "ready", "signed_in", "engine_step",
-    // "engine_done", "thumb_ready" (with "vid").
+    // Events with no request: "ready", "signed_in", "dl", "engine_step",
+    // "engine_done", "thumb_ready" and "thumb_dropped" (with "vid": the picture
+    // thumbnail() gave out is about to go).
     int add_listener(Owner owner, Reply fn);
     void remove_listener(int id);
 
     // Installs or updates yt-dlp (helper/setup-engine.sh), restarting the
-    // helper afterwards. Progress arrives as "engine_step"/"engine_done".
+    // helper afterwards if there is a new one, as soon as nothing loads, plays
+    // or downloads. Progress arrives as "engine_step"/"engine_done".
     void setup_engine();
     bool engine_busy() const { return engine_busy_; }
+    // The player tells while a video streams through the helper.
+    void set_playing(bool playing);
 
     // 64x36 rounded thumbnail for a video, or null while it is being fetched
     // (a "thumb_ready" event follows). Kept for the app's lifetime, bounded.
@@ -94,12 +100,15 @@ private:
     YouTube();
     void handle(const Json& message);
     void emit(const Json& event);
+    void fail_pending(const char* error);
+    void restart_when_idle();
     void pump();
     static void wake_cb(void* self);
     static void timer_cb(lv_timer_t* timer);
 
     std::shared_ptr<Impl> impl_;
     bool ready_ = false;
+    int run_ = 0;
     bool signed_in_ = false;
     bool engine_busy_ = false;
     std::string engine_;

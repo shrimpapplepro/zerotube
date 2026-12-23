@@ -28,9 +28,12 @@ public:
     // Called by the state when a list or the account changes.
     void refresh();
     void thumbnail_ready(const std::string& vid);
+    void thumbnail_dropped(const std::string& vid);
     // A download moved on: redraw its row, or the body when its state changed.
     void download_changed(const std::string& vid, bool structural);
     void refresh_hint() { if (hint_) update_hint(); }
+    // A note in the hint line. False when the lists are not on the screen, or it says something else.
+    static bool show_note(const std::string& text);
 
 protected:
     void build_content(lv_obj_t* content) override;

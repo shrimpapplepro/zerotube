@@ -29,13 +29,14 @@ constexpr uint32_t kRed = 0xff0033;
 constexpr uint32_t kOsdMs = 3000;
 constexpr int kTrackX = 10;
 constexpr int kTrackW = kW - 20;
+constexpr uint32_t kSpinnerMs = 1500;  // a hiccup shorter than this is not worth a word
 constexpr uint32_t kStallMs = 8000;
 constexpr const char* kSlowHint = "Slow connection. Downloaded videos play offline: Account (3) > Downloads";
 
 // Appended to an error when it smells like the network.
-std::string offline_hint(const std::string& error, bool always = false) {
-    if (!always && !net::looks_offline(error)) return "";
-    return "\nBad connection? Downloads play offline: Account > Downloads";
+std::string offline_hint(const std::string& error) {
+    if (!net::looks_offline(error)) return "";
+    return "\nDownloads play offline: Account (3)";
 }
 
 // Frames in the panel's own format: the CP0 renders RGB565, so a frame blits
@@ -57,6 +58,9 @@ std::string clock_text(double seconds) {
     else std::snprintf(buf, sizeof(buf), "%d:%02d", s / 60, s % 60);
     return buf;
 }
+
+// For all videos until the app closes: whoever turns one down means the next too.
+int g_volume = 100;
 
 void plain(lv_obj_t* obj) {
     lv_obj_remove_style_all(obj);
@@ -84,6 +88,7 @@ PlayerScreen::PlayerScreen(viewmodel::BaseViewModel& view_model, app::AssetManag
 PlayerScreen::~PlayerScreen() {
     if (timer_) lv_timer_delete(timer_);
     platform::clear_screen_key_handler(this);
+    net::YouTube::instance().set_playing(false);
     player_.stop();
     lv_image_cache_drop(&frame_dsc_);
 }
@@ -109,8 +114,12 @@ void PlayerScreen::build_content(lv_obj_t* content) {
     // Loading / error, centred.
     status_ = lv_obj_create(content);
     plain(status_);
-    lv_obj_set_size(status_, kW - 30, 110);
+    lv_obj_set_size(status_, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
     lv_obj_align(status_, LV_ALIGN_CENTER, 0, 8);
+    lv_obj_set_style_pad_all(status_, 10, 0);
+    lv_obj_set_style_radius(status_, 10, 0);
+    lv_obj_set_style_bg_color(status_, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(status_, LV_OPA_80, 0);  // readable over a stopped picture too
     lv_obj_set_flex_flow(status_, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(status_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_row(status_, 6, 0);
@@ -122,7 +131,7 @@ void PlayerScreen::build_content(lv_obj_t* content) {
     lv_obj_set_style_arc_color(status_spinner_, lv_color_hex(kRed), LV_PART_INDICATOR);
     status_title_ = label(status_, f_status, 0xf1f1f1, "");
     status_detail_ = label(status_, f_small, 0xaaaaaa, "");
-    lv_obj_set_width(status_detail_, kW - 40);
+    lv_obj_set_width(status_detail_, kW - 50);
     lv_label_set_long_mode(status_detail_, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_align(status_detail_, LV_TEXT_ALIGN_CENTER, 0);
 
@@ -213,9 +222,8 @@ void PlayerScreen::resolve() {
             return;
         }
         resolved_ = true;
-        player_.set_volume(volume_);
         player_.open(req.local_path, kW, kH, kFrameFormat, "", last_position_);
-        player_.set_volume(volume_);
+        player_.set_volume(g_volume);
         return;
     }
     resolving_ = true;
@@ -223,20 +231,34 @@ void PlayerScreen::resolve() {
     set_status("Loading", "", true);
     net::YouTube::instance().request(
         {{"cmd", "resolve"}, {"vid", req.id}}, alive_, [this](const net::YouTube::Json& reply) {
-            resolving_ = false;
             if (!reply.value("ok", false)) {
+                resolving_ = false;
                 error_ = reply.value("error", "Cannot play this video");
                 set_status("Can't play this video", (error_ + "\nR to retry   Esc back" + offline_hint(error_)).c_str(),
                            false);
                 return;
             }
-            resolved_ = true;
             video_url_ = reply.value("video", "");
             audio_url_ = reply.value("audio", "");
-            player_.set_volume(volume_);
-            player_.open(video_url_, kW, kH, kFrameFormat, "", last_position_, audio_url_);
-            player_.set_volume(volume_);
+            net::YouTube::instance().set_playing(true);
+            // Where an ad would come first, YouTube refuses the video until that is over.
+            waiting_ = true;
+            opens_at_ = lv_tick_get() + 1000 * static_cast<uint32_t>(reply.value("wait", 0));
+            if (timer_) lv_timer_ready(timer_);
         });
+}
+
+void PlayerScreen::open_stream() {
+    waiting_ = resolving_ = false;
+    resolved_ = true;
+    player_.open(video_url_, kW, kH, kFrameFormat, "", last_position_, audio_url_);
+    player_.set_volume(g_volume);
+}
+
+void PlayerScreen::toast(const char* text) {
+    view::set_label_text_if_changed(toast_, text);
+    toast_until_ = lv_tick_get() + 1200;
+    if (timer_) lv_timer_ready(timer_);
 }
 
 void PlayerScreen::show_osd() {
@@ -250,6 +272,8 @@ void PlayerScreen::tick_cb(lv_timer_t* timer) {
 
 void PlayerScreen::tick() {
     using State = platform::MediaStatus::State;
+    const int opens_in = waiting_ ? static_cast<int32_t>(opens_at_ - lv_tick_get()) : 0;  // ms
+    if (waiting_ && opens_in <= 0) open_stream();
     const auto st = player_.status();
 
     int w = 0, h = 0;
@@ -274,31 +298,30 @@ void PlayerScreen::tick() {
         }
     }
 
-    // Waiting on the network: loading, seeking, or playing with the clock
-    // stopped. Past kStallMs, say the downloads play offline.
+    // Waiting on the network: loading, seeking, or nothing left to play. Past
+    // kStallMs, say the downloads play offline.
     const uint32_t now_ms = lv_tick_get();
     const bool streaming = view_model().play_request().local_path.empty();
-    const bool waiting = streaming && (resolving_ || st.state == State::Opening || st.seeking ||
-                                       (st.state == State::Playing && st.position == stall_position_));
-    if (!waiting) stall_since_ = now_ms;
-    stall_position_ = st.position;
+    const bool waiting = streaming && (resolving_ || st.state == State::Opening || st.seeking || st.buffering);
+    if (!waiting || waiting_) stall_since_ = now_ms;
     const bool stalled = waiting && now_ms - stall_since_ > kStallMs;
 
     // Status line in the middle.
     if (!error_.empty()) {
         // shown by resolve()
+    } else if (waiting_) {
+        set_status("Loading", ("YouTube lets it start in " + std::to_string((opens_in + 999) / 1000) + " s").c_str(),
+                   true);
     } else if (resolving_ || st.state == State::Opening || (resolved_ && st.state == State::Idle)) {
         set_status("Loading", stalled ? kSlowHint : "", true);
     } else if (st.state == State::Error) {
         error_ = st.error;
-        const bool local = !view_model().play_request().local_path.empty();
         set_status("Playback stopped",
-                   (st.error + "\nR to retry   Esc back" + (local ? std::string() : offline_hint(st.error, true))).c_str(),
-                   false);
+                   (st.error + "\nR to retry   Esc back" + (streaming ? offline_hint(st.error) : "")).c_str(), false);
     } else if (st.seeking && lv_obj_has_flag(video_, LV_OBJ_FLAG_HIDDEN)) {
         set_status("", stalled ? kSlowHint : "", true);
-    } else if (stalled && st.state == State::Playing) {
-        set_status("Buffering", kSlowHint, true);
+    } else if (waiting && st.state == State::Playing && now_ms - stall_since_ > kSpinnerMs) {
+        set_status("Buffering", stalled ? kSlowHint : "", true);
     } else {
         set_status(nullptr, nullptr, false);
     }
@@ -344,6 +367,9 @@ bool PlayerScreen::key_handler(uint32_t key, void* user_data) {
 bool PlayerScreen::on_key(uint32_t key) {
     using State = platform::MediaStatus::State;
     const auto st = player_.status();
+    if (!error_.empty() && (key == LV_KEY_ENTER || key == ' ' || key == LV_KEY_LEFT || key == LV_KEY_RIGHT)) {
+        return true;  // there is nothing to pause or skip in; R starts it again
+    }
     switch (key) {
         case LV_KEY_ESC:
         case LV_KEY_BACKSPACE:
@@ -361,22 +387,18 @@ bool PlayerScreen::on_key(uint32_t key) {
             show_osd();
             return true;
         case LV_KEY_LEFT:
-            player_.seek_by(-10);
-            show_osd();
-            return true;
         case LV_KEY_RIGHT:
-            player_.seek_by(10);
+            if (st.seekable) player_.seek_by(key == LV_KEY_LEFT ? -10 : 10);
+            else toast("Live: no skipping");
             show_osd();
             return true;
         case LV_KEY_UP:
         case LV_KEY_DOWN: {
-            volume_ = std::clamp(volume_ + (key == LV_KEY_UP ? 10 : -10), 0, 150);
-            player_.set_volume(volume_);
+            g_volume = std::clamp(g_volume + (key == LV_KEY_UP ? 10 : -10), 0, 150);
+            player_.set_volume(g_volume);
             char buf[32];
-            std::snprintf(buf, sizeof(buf), "Volume %d%%", volume_);
-            view::set_label_text_if_changed(toast_, buf);
-            toast_until_ = lv_tick_get() + 1200;
-            if (timer_) lv_timer_ready(timer_);
+            std::snprintf(buf, sizeof(buf), "Volume %d%%", g_volume);
+            toast(buf);
             return true;
         }
         case 'r':

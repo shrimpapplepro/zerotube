@@ -21,7 +21,8 @@ rsync -a --delete --exclude build/ --exclude .git/ --exclude dist/ --exclude .ca
 echo "==> build in $IMAGE"
 ssh "$HOST" "cd $REMOTE && docker run --rm -u \$(id -u):\$(id -g) -e HOME=/tmp -v \$PWD:/src -w /src $IMAGE sh -ec '
     cmake --preset cp0-native -DCM0_SDK_ROOT=/ -U APP_INSTALL_SYSTEMD_SERVICE >/dev/null
-    cmake --build --preset cp0-native-rel -j4 2>&1 | grep -E \"error|warning: unused|Playback\" || true
+    cmake --build --preset cp0-native-rel -j4 >/tmp/build.log 2>&1 || { grep -E -A3 \"error\" /tmp/build.log | head -60; exit 1; }
+    grep -E \"warning: unused|Playback\" /tmp/build.log || true
     test -x build/cp0-native/Release/zerotube || test -x build/cp0-native/zerotube
     rm -rf dist
     cpack --config build/cp0-native/CPackConfig.cmake -G DEB -C Release -B dist >/dev/null

@@ -19,16 +19,22 @@ MB, which FFmpeg's http reader does not do; the proxy turns FFmpeg's one long
 GET (and its seeks) into 1 MB range requests on a kept-alive connection.
 """
 
+import contextlib
+import functools
 import http.client
 import http.server
 import json
+import math
 import os
 import re
 import secrets
+import select
 import shutil
 import socket
 import socketserver
+import ssl
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -82,10 +88,13 @@ _out_lock = threading.Lock()
 
 
 def send(obj):
-    line = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    line = json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n"
+    # A title can hold half an emoji (a lone surrogate), which UTF-8 has no form
+    # for: show "?" there rather than lose the whole list.
+    data = line.encode("utf-8", "replace")
     with _out_lock:
-        sys.stdout.write(line + "\n")
-        sys.stdout.flush()
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
 
 
 def log(*args):
@@ -103,13 +112,94 @@ else:
     IMPORT_ERROR = ""
 
 
-def signed_in():
+SIGNED_IN = re.compile(r"youtube\.com\t.*\t(SAPISID|__Secure-3PAPISID)\t")
+_cookie_lock = threading.Lock()
+_cookie_gen = 0  # counts sign-ins and sign-outs
+
+
+def read_text(path):
     try:
-        with open(COOKIES, encoding="utf-8", errors="replace") as f:
-            text = f.read()
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
     except OSError:
-        return False
-    return bool(re.search(r"youtube\.com\t.*\t(SAPISID|__Secure-3PAPISID)\t", text))
+        return ""
+
+
+def signed_in():
+    return bool(SIGNED_IN.search(read_text(COOKIES)))
+
+
+# yt-dlp writes its cookie file back when it closes, in place: empty first, then
+# line by line. With several requests running, one could read the file half
+# written (and then save that: signed out for good), bring a just deleted
+# sign-in back, or put old cookies over new ones. So every request works on its
+# own copy in RAM, and what YouTube changed in it is merged into the real file
+# in one step.
+
+def lend_cookies():
+    """(path of a private copy or None, its text, the sign-in it belongs to)"""
+    with _cookie_lock:
+        text = read_text(COOKIES)
+        gen = _cookie_gen
+    if not SIGNED_IN.search(text):
+        return None, "", gen
+    folder = os.path.join(RUNTIME, APP)
+    os.makedirs(folder, exist_ok=True)
+    fd, path = tempfile.mkstemp(prefix="cookies-", dir=folder)  # mode 0600
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    return path, text, gen
+
+
+def cookie_lines(text):
+    out = {}
+    for line in text.splitlines():
+        f = line.split("\t")
+        if len(f) == 7:
+            out[(f[0], f[2], f[5])] = line  # domain, path, name
+    return out
+
+
+def return_cookies(path, lent, gen):
+    text = read_text(path)
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    before, after = cookie_lines(lent), cookie_lines(text)
+    with _cookie_lock:
+        if gen != _cookie_gen:
+            return  # signed out, or in again, while the request ran
+        now = cookie_lines(read_text(COOKIES))
+        new = {k: v for k, v in now.items() if k in after or k not in before}
+        new.update({k: v for k, v in after.items() if before.get(k) != v})
+        if new == now:
+            return
+        body = "# Netscape HTTP Cookie File\n" + "\n".join(new.values()) + "\n"
+        if SIGNED_IN.search(body):  # never trade a sign-in for none
+            save_cookies(body)
+
+
+def save_cookies(text):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = COOKIES + ".part"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, COOKIES)
+
+
+def clear_lent_cookies():
+    """Copies a helper that was killed left behind."""
+    folder = os.path.join(RUNTIME, APP)
+    try:
+        for name in os.listdir(folder):
+            if name.startswith("cookies-"):
+                os.remove(os.path.join(folder, name))
+    except OSError:
+        pass
 
 
 # Set when YouTube says the saved cookies are no longer valid (it rotates a
@@ -123,6 +213,9 @@ def is_rejection(text):
 
 
 class Quiet:
+    def __init__(self, gen):
+        self.gen = gen
+
     def debug(self, msg):
         pass
 
@@ -131,7 +224,7 @@ class Quiet:
 
     def warning(self, msg):
         global _cookies_rejected
-        if "cookies are no longer valid" in msg:
+        if "cookies are no longer valid" in msg and self.gen == _cookie_gen:
             _cookies_rejected = True
         log("warn:", msg[:300])
 
@@ -139,20 +232,27 @@ class Quiet:
         log("error:", msg[:300])
 
 
+@contextlib.contextmanager
 def ydl(cookies=True, **extra):
+    jar, lent, gen = lend_cookies() if cookies else (None, "", _cookie_gen)
     opts = {
         "quiet": True,
         "no_warnings": False,
-        "logger": Quiet(),
+        "logger": Quiet(gen),
         "skip_download": True,
         "noplaylist": True,
         "socket_timeout": 20,
         "extractor_retries": 1,
     }
-    if cookies and signed_in():
-        opts["cookiefile"] = COOKIES
+    if jar:
+        opts["cookiefile"] = jar
     opts.update(extra)
-    return yt_dlp.YoutubeDL(opts)
+    try:
+        with yt_dlp.YoutubeDL(opts) as y:
+            yield y
+    finally:
+        if jar:
+            return_cookies(jar, lent, gen)
 
 
 # ---- lists -----------------------------------------------------------------
@@ -396,13 +496,14 @@ def fetch_thumb(vid, url):
             os.replace(tmp, path)
         except Exception as exc:
             log("thumb", vid, exc)
+            send({"ev": "thumb_failed", "vid": vid})  # so the app can ask again later
             return
     send({"ev": "thumb", "vid": vid, "path": path})
 
 
 def cmd_thumbs(req):
     os.makedirs(THUMBS, exist_ok=True)
-    for vid in req.get("ids") or []:
+    for vid in dict.fromkeys(req.get("ids") or []):
         if isinstance(vid, str) and re.fullmatch(r"[\w-]{11}", vid):
             threading.Thread(target=fetch_thumb, args=(vid, thumb_url(vid)), daemon=True).start()
     return {}
@@ -410,15 +511,57 @@ def cmd_thumbs(req):
 
 # ---- playback proxy --------------------------------------------------------
 
+IDLE = 30     # s; a connection older than this may be gone (YouTube closes idle ones)
+SILENCE = 10  # s without a single byte: it is gone, open another
+
+
 class Stream:
-    def __init__(self, url, headers, size):
-        self.url = url
-        self.headers = {k: v for k, v in (headers or {}).items()}
-        self.size = size or 0
+    """One file of the video being watched: the picture, or the sound."""
+
+    def __init__(self, vid, fmt):
+        self.vid = vid
+        self.format_id = fmt.get("format_id")
+        self.size = fmt.get("filesize") or 0
+        self.renewed = None
+        self.take(fmt)
+
+    def take(self, fmt):
+        self.origin = self.url = fmt["url"]
+        self.headers = dict(fmt.get("http_headers") or {})
+        self.opens = time.monotonic() + wait_for(fmt)
+
+
+def wait_for(fmt):
+    """Seconds until YouTube honours this link. When a video would start with an
+    ad, that is as long as the ad runs (or until it could be skipped), and 403
+    before that. yt-dlp works it out and waits in its own downloads."""
+    return min(90, max(0, (fmt.get("available_at") or 0) - time.time()))
 
 
 _streams = {}
 _streams_lock = threading.Lock()
+_renew_lock = threading.Lock()
+
+
+class PlayerGone(Exception):
+    """FFmpeg closed its side: a seek, the end, or its own time-out."""
+
+
+class Refused(IOError):
+    """YouTube answers, but does not give the file."""
+
+    def __init__(self, status, body):
+        super().__init__("upstream %d %r" % (status, body[:80]))
+        self.status = status
+
+
+@functools.cache
+def tls():
+    """One for every connection: loading the CA certificates anew takes the CM0
+    90 ms each time, and every seek opens two."""
+    ctx = ssl.create_default_context()
+    ctx.set_alpn_protocols(["http/1.1"])
+    return ctx
 
 
 def upstream_size(stream):
@@ -435,28 +578,61 @@ def upstream_size(stream):
 
 def range_get(stream, start, end, conn=None, redirects=5):
     url = stream.url
-    for _ in range(redirects):
-        u = urllib.parse.urlsplit(url)
-        if conn is None or getattr(conn, "_zt_host", None) != u.netloc:
-            if conn is not None:
-                conn.close()
-            conn = http.client.HTTPSConnection(u.netloc, timeout=20)
-            conn._zt_host = u.netloc
-        path = u.path + ("?" + u.query if u.query else "")
-        hdrs = dict(stream.headers)
-        hdrs["Range"] = "bytes=%d-%d" % (start, end)
-        hdrs["Accept-Encoding"] = "identity"
-        conn.request("GET", path, headers=hdrs)
-        resp = conn.getresponse()
-        if resp.status in (301, 302, 303, 307, 308):
-            url = urllib.parse.urljoin(url, resp.getheader("Location"))
-            resp.read()
-            continue
-        if resp.status not in (200, 206):
-            body = resp.read(200)
-            raise IOError("upstream %d %r" % (resp.status, body[:80]))
-        return resp, conn
-    raise IOError("too many redirects")
+    try:
+        if conn is not None and time.monotonic() - conn._zt_asked > IDLE:
+            conn.close()
+            conn = None
+        for _ in range(redirects):
+            u = urllib.parse.urlsplit(url)
+            if conn is None or conn._zt_host != u.netloc:
+                if conn is not None:
+                    conn.close()
+                conn = http.client.HTTPSConnection(u.netloc, timeout=SILENCE, context=tls())
+                conn._zt_host = u.netloc
+            path = u.path + ("?" + u.query if u.query else "")
+            hdrs = dict(stream.headers)
+            hdrs["Range"] = "bytes=%d-%d" % (start, end)
+            hdrs["Accept-Encoding"] = "identity"
+            conn._zt_asked = time.monotonic()
+            conn.request("GET", path, headers=hdrs)
+            resp = conn.getresponse()
+            if resp.status in (301, 302, 303, 307, 308):
+                url = urllib.parse.urljoin(url, resp.getheader("Location"))
+                resp.read()
+                continue
+            # 200 is the whole file: only right from the start of it.
+            if resp.status != 206 and not (resp.status == 200 and start == 0):
+                raise Refused(resp.status, resp.read(200))
+            stream.url = url  # the next piece goes straight where this one was sent
+            return resp, conn
+        raise IOError("too many redirects")
+    except Exception:
+        if conn is not None:
+            conn.close()
+        stream.url = stream.origin
+        raise
+
+
+def renew(stream, refused):
+    """A new link for the same file, when YouTube turns the old one away: links
+    last about six hours and only work from the network they were made for (so
+    not after a move from home Wi-Fi to a phone's hotspot), and now and then a
+    new one is refused too. False when that is not going to help."""
+    with _renew_lock:
+        if stream.origin != refused:
+            return True  # the other stream's thread just did it for both
+        if stream.renewed is not None and time.monotonic() - stream.renewed < 60:
+            return False
+        log("stream link refused, asking for a new one:", stream.vid)
+        fresh = {f.get("format_id"): f for f in playable(extract(stream.vid))}
+        with _streams_lock:
+            both = [st for st in _streams.values() if st.vid == stream.vid]
+        for st in both + [stream]:
+            st.renewed = time.monotonic()
+            fmt = fresh.get(st.format_id)
+            if fmt and (fmt.get("filesize") or st.size) == st.size:
+                st.take(fmt)
+        return stream.origin != refused
 
 
 class ProxyHandler(http.server.BaseHTTPRequestHandler):
@@ -503,50 +679,101 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        self.send_response(206 if partial else 200)
-        self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Content-Length", str(end - start + 1))
-        if partial:
-            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
-        self.end_headers()
-        if head:
-            return
+        self.answered = False
+
+        def answer():
+            self.answered = True
+            self.send_response(206 if partial else 200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(end - start + 1))
+            if partial:
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+            self.end_headers()
+
+        try:
+            if head:
+                answer()
+            else:
+                self.copy(stream, start, end, answer)
+        except PlayerGone:
+            self.close_connection = True
+        except Exception as exc:
+            log("proxy", str(exc) or repr(exc))
+            # Close, always: an answer that stays open but silent leaves FFmpeg
+            # waiting out its 30 s time-out instead of asking again.
+            self.close_connection = True
+            if not self.answered:
+                self.send_error(502)
+
+    def copy(self, stream, pos, end, answer):
+        """Bytes pos..end of the file to the player, piece by piece. Whatever goes
+        wrong on YouTube's side (a connection closed during a pause, Wi-Fi that
+        drops and comes back) is tried again for as long as the player waits."""
         conn = None
-        pos = start
+        failed = 0  # tries in a row that brought nothing
         try:
             while pos <= end:
-                chunk_end = min(end, pos + CHUNK - 1)
-                for attempt in range(3):
-                    try:
-                        resp, conn = range_get(stream, pos, chunk_end, conn)
-                        while True:
-                            data = resp.read(64 * 1024)
-                            if not data:
-                                break
-                            self.wfile.write(data)
-                            pos += len(data)
-                        break
-                    except (BrokenPipeError, ConnectionResetError):
-                        raise
-                    except Exception as exc:
-                        log("proxy chunk", pos, exc)
-                        if conn is not None:
-                            conn.close()
-                            conn = None
-                        if attempt == 2:
+                before, link = pos, stream.origin
+                piece_end = min(end, pos + CHUNK - 1)
+                while (left := stream.opens - time.monotonic()) > 0:
+                    if self.player_left(min(left, 1)):
+                        raise PlayerGone()
+                try:
+                    resp, conn = range_get(stream, pos, piece_end, conn)
+                    if not self.answered:
+                        answer()  # not before: a video YouTube refuses fails at once
+                    while pos <= end:
+                        data = resp.read(16 * 1024)[:end - pos + 1]
+                        if not data:
+                            break
+                        t = time.monotonic()
+                        self.to_player(data)
+                        pos += len(data)
+                        if time.monotonic() - t > IDLE:
+                            break  # it was paused: do not trust this connection any more
+                    if pos == before:
+                        raise IOError("no data")
+                    if pos <= piece_end:
+                        conn.close()
+                        conn = None
+                    failed = 0
+                except PlayerGone:
+                    raise
+                except Exception as exc:
+                    if conn is not None:
+                        conn.close()
+                        conn = None
+                    if isinstance(exc, Refused) and exc.status in (401, 403, 404, 410):
+                        if not renew(stream, link):
                             raise
-                        time.sleep(0.5)
-                if pos <= chunk_end:  # short read: retry from where it stopped
-                    continue
-        except (BrokenPipeError, ConnectionResetError):
-            pass  # FFmpeg seeked or closed
-        except Exception as exc:
-            log("proxy", exc)
-            self.close_connection = True
+                    failed = 0 if pos > before else failed + 1
+                    if failed > 1:  # the first new try is free: mostly it is all that was needed
+                        log("proxy: byte %d, try %d: %s" % (pos, failed, str(exc) or repr(exc)))
+                    if failed and self.player_left(0 if failed == 1 else 1 if failed < 5 else 2):
+                        raise PlayerGone()
         finally:
             if conn is not None:
                 conn.close()
+
+    def to_player(self, data):
+        try:
+            self.wfile.write(data)
+        except OSError as exc:
+            raise PlayerGone() from exc
+
+    def player_left(self, wait):
+        """Waits, but not for a player that has hung up."""
+        ready, _, _ = select.select([self.connection], [], [], wait)
+        if not ready:
+            return False
+        try:
+            if self.connection.recv(1, socket.MSG_PEEK) == b"":
+                return True
+        except OSError:
+            return True
+        time.sleep(wait)
+        return False
 
 
 class ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -566,16 +793,18 @@ FORMAT = (
 )
 
 
-def register(fmt):
+def register(vid, fmt, streams):
     if (fmt.get("protocol") or "").startswith("m3u8"):
         # Live (HLS): short segments, no throttling, and FFmpeg reads the
         # playlist itself. The proxy only helps one long file.
         return fmt["url"]
     token = secrets.token_urlsafe(9)
-    size = fmt.get("filesize") or 0
-    with _streams_lock:
-        _streams[token] = Stream(fmt["url"], fmt.get("http_headers"), size)
+    streams[token] = Stream(vid, fmt)
     return PROXY_BASE + token
+
+
+def playable(info):
+    return [f for f in info.get("requested_formats") or [info] if f.get("url")]
 
 
 def resolve(vid, cookies):
@@ -608,24 +837,32 @@ def extract(vid):
         return resolve(vid, cookies=True)
 
 
+_resolve_seq = 0
+
+
 def cmd_resolve(req):
-    info = extract(check_vid(req))
+    global _resolve_seq
+    vid = check_vid(req)
     with _streams_lock:
-        _streams.clear()  # one video at a time
-    fmts = info.get("requested_formats") or [info]
+        _resolve_seq += 1
+        seq = _resolve_seq
+    info = extract(vid)
+    streams = {}
     video = audio = ""
-    for f in fmts:
-        if not f.get("url"):
-            continue
-        if f.get("vcodec") not in (None, "none"):
+    wait = max((wait_for(f) for f in playable(info)), default=0)
+    for f in playable(info):
+        if f.get("vcodec") not in (None, "none"):  # with sound in it too, or only the picture
             if not video:
-                video = register(f)
-            if f.get("acodec") not in (None, "none") and not audio:
-                audio = ""  # muxed: the one URL carries both
+                video = register(vid, f, streams)
         elif f.get("acodec") not in (None, "none") and not audio:
-            audio = register(f)
+            audio = register(vid, f, streams)
     if not video and not audio:
         raise ValueError("no playable stream")
+    with _streams_lock:
+        if seq != _resolve_seq:  # a slower, older one must not end the video that is playing
+            raise RuntimeError("Another video was opened")
+        _streams.clear()  # one video at a time
+        _streams.update(streams)
     if not video:
         video, audio = audio, ""
     return {
@@ -635,6 +872,7 @@ def cmd_resolve(req):
         "channel": info.get("channel") or info.get("uploader") or "",
         "duration": int(info.get("duration") or 0),
         "live": bool(info.get("is_live")),
+        "wait": math.ceil(wait),
     }
 
 
@@ -652,7 +890,7 @@ FILE_RE = re.compile(r"\[([\w-]{11})\]\.(mp4|mkv|webm|m4a)$")
 _dl_cv = threading.Condition()
 _dl_queue = []   # vids waiting their turn
 _dl_items = {}   # vid -> item, while queued / downloading / failed
-_dl_cancel = set()
+_dl_cancel = []  # items deleted while they were being downloaded
 _index_lock = threading.Lock()
 
 
@@ -666,13 +904,16 @@ def load_index():
 
 
 def save_index(index):
-    os.makedirs(DATA_DIR, exist_ok=True)
     tmp = DOWNLOAD_INDEX + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(index, f, ensure_ascii=False)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, DOWNLOAD_INDEX)
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(index, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, DOWNLOAD_INDEX)
+    except OSError as exc:  # no space left, say: the videos themselves matter more
+        log("download index", exc)
 
 
 def index_set(vid, entry):
@@ -768,14 +1009,19 @@ def cmd_dl_formats(req):
 
 
 def emit_dl(item):
-    send({"ev": "dl", "item": dict(item)})
+    if not cancelled(item):  # the app has already taken it off the list
+        send({"ev": "dl", "item": dict(item)})
+
+
+def cancelled(item):
+    return any(c is item for c in list(_dl_cancel))
 
 
 def cmd_download(req):
     vid = check_vid(req)
     with _dl_cv:
         cur = _dl_items.get(vid)
-        if cur and cur["state"] in ("queued", "downloading", "saving"):
+        if cur and cur["state"] in ("queued", "downloading", "saving") and not cancelled(cur):
             return {"item": dict(cur)}
         item = {
             "id": vid,
@@ -789,7 +1035,6 @@ def cmd_download(req):
             "added": time.time(),
         }
         _dl_items[vid] = item
-        _dl_cancel.discard(vid)
         _dl_queue.append(vid)
         _dl_cv.notify()
     entry = {k: item[k] for k in ("title", "channel", "duration", "height", "added")}
@@ -811,7 +1056,7 @@ def run_download(item, cookies):
     state = {"planned": 0, "last": 0.0}
 
     def progress(d):
-        if vid in _dl_cancel:
+        if cancelled(item):
             raise Cancelled()
         name = d.get("filename") or ""
         if d.get("status") == "finished":
@@ -872,13 +1117,14 @@ def keep_thumb(vid):
         kept = os.path.join(KEPT_THUMBS, vid + ".jpg")
         cached = os.path.join(THUMBS, vid + ".jpg")
         if os.path.exists(cached):
-            shutil.copyfile(cached, kept)
+            shutil.copyfile(cached, kept + ".part")
         else:
             req = urllib.request.Request(thumb_url(vid), headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(req, timeout=15) as r:
                 data = r.read()
-            with open(kept, "wb") as f:
+            with open(kept + ".part", "wb") as f:
                 f.write(data)
+        os.replace(kept + ".part", kept)
     except Exception as exc:
         log("keep thumb", vid, exc)
 
@@ -896,52 +1142,49 @@ def download_worker():
         emit_dl(item)
         log("download start", vid)
         try:
-            try:
-                path, info = run_download(item, cookies=False)
-            except (Cancelled, RuntimeError):
-                raise
-            except Exception as first:
-                if not signed_in() or vid in _dl_cancel:
-                    raise
-                log("anonymous download failed, retrying signed in:", first)
-                path, info = run_download(item, cookies=True)
+            download_one(vid, item)
         except Exception as exc:
-            cancelled = vid in _dl_cancel or isinstance(exc, Cancelled) or "Cancelled" in repr(exc)
             with _dl_cv:
-                _dl_cancel.discard(vid)
-                if cancelled:
-                    _dl_items.pop(vid, None)
-            if cancelled:
+                stopped = cancelled(item)
+                if stopped and _dl_items.get(vid) is item:
+                    _dl_items.pop(vid)
+            if stopped:
                 remove_partials(vid)
                 log("download cancelled", vid)
-                continue  # dl_delete already told the app
-            item.update(state="failed", error=short_error(exc))
-            log("download failed", vid, repr(exc)[:300])
-            emit_dl(item)
-            continue
+            else:
+                item.update(state="failed", error=short_error(exc))
+                log("download failed", vid, repr(exc)[:300])
+                emit_dl(item)
         with _dl_cv:
-            cancelled = vid in _dl_cancel
-            _dl_cancel.discard(vid)
-            _dl_items.pop(vid, None)
-        if cancelled:  # deleted while ffmpeg was joining the parts
-            for p in (path,):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
-            remove_partials(vid)
-            continue
-        size = os.path.getsize(path)
-        item.update(state="done", pct=100, size=size, path=path,
-                    title=item["title"] or info.get("title") or "",
-                    channel=item["channel"] or info.get("channel") or info.get("uploader") or "",
-                    duration=item["duration"] or int(info.get("duration") or 0))
-        index_set(vid, {k: item[k] for k in ("title", "channel", "duration", "height", "added")}
-                  | {"state": "done"})
-        remove_partials(vid)  # leftovers, and the .partial folder once empty
-        keep_thumb(vid)
-        log("download done", vid, path, "%d MB" % (size >> 20))
-        emit_dl(item)
+            _dl_cancel[:] = [c for c in _dl_cancel if c is not item]
+
+
+def download_one(vid, item):
+    try:
+        path, info = run_download(item, cookies=False)
+    except (Cancelled, RuntimeError):
+        raise
+    except Exception as first:
+        if not signed_in() or cancelled(item):
+            raise
+        log("anonymous download failed, retrying signed in:", first)
+        path, info = run_download(item, cookies=True)
+    with _dl_cv:
+        if cancelled(item):  # deleted while ffmpeg was joining the parts
+            os.remove(path)
+            raise Cancelled()
+        _dl_items.pop(vid, None)
+    size = os.path.getsize(path)
+    item.update(state="done", pct=100, size=size, path=path,
+                title=item["title"] or info.get("title") or "",
+                channel=item["channel"] or info.get("channel") or info.get("uploader") or "",
+                duration=item["duration"] or int(info.get("duration") or 0))
+    index_set(vid, {k: item[k] for k in ("title", "channel", "duration", "height", "added")}
+              | {"state": "done"})
+    remove_partials(vid)  # leftovers, and the .partial folder once empty
+    keep_thumb(vid)
+    log("download done", vid, path, "%d MB" % (size >> 20))
+    emit_dl(item)
 
 
 threading.Thread(target=download_worker, daemon=True).start()
@@ -985,6 +1228,7 @@ def cmd_downloads(req):
     if stale:
         with _index_lock:
             index = load_index()
+            files = downloaded_files()  # again: one may have finished just now
             for vid in [v for v, m in index.items() if m.get("state") == "done" and v not in files]:
                 index.pop(vid)
             save_index(index)
@@ -997,7 +1241,7 @@ def cmd_dl_delete(req):
     with _dl_cv:
         item = _dl_items.get(vid)
         if item and item["state"] in ("downloading", "saving"):
-            _dl_cancel.add(vid)  # the worker stops and cleans up
+            _dl_cancel.append(item)  # the worker stops and cleans up
         else:
             _dl_items.pop(vid, None)
             if vid in _dl_queue:
@@ -1053,30 +1297,23 @@ def account_header():
     return find_key(data, "activeAccountHeaderRenderer") or {}
 
 
-_sign_in_check = (None, True)  # (cookie file mtime, works)
+_sign_in_ok = (None, 0.0)  # (which sign-in, when it was last seen to work)
 
 
 def sign_in_works():
-    """Whether YouTube still accepts the saved cookies; asked once per cookie
-    file. A network error counts as yes: no claim of expiry on a bad link."""
-    global _sign_in_check
-    try:
-        mtime = os.path.getmtime(COOKIES)
-    except OSError:
-        return False
-    if _sign_in_check[0] == mtime:
-        return _sign_in_check[1]
+    """Whether YouTube still accepts the saved cookies; a yes holds for ten
+    minutes. A network error counts as yes: no claim of expiry on a bad link."""
+    global _sign_in_ok
+    gen = _cookie_gen
+    if _sign_in_ok[0] == gen and time.monotonic() - _sign_in_ok[1] < 600:
+        return True
     try:
         works = bool(text_of(account_header().get("accountName")))
     except Exception as exc:
         log("sign-in check", exc)
         return True
-    # yt-dlp writes the cookie file back after a request: key on the new mtime.
-    try:
-        mtime = os.path.getmtime(COOKIES)
-    except OSError:
-        pass
-    _sign_in_check = (mtime, works)
+    if works:
+        _sign_in_ok = (gen, time.monotonic())
     return works
 
 
@@ -1098,22 +1335,26 @@ def cmd_account(req):
             path = os.path.join(THUMBS, "avatar.jpg")
             with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=15) as r:
                 data = r.read()
-            with open(path, "wb") as f:
+            with open(path + ".part", "wb") as f:
                 f.write(data)
+            os.replace(path + ".part", path)
             out["avatar"] = path
         if not out["name"] or _cookies_rejected:
             out["expired"] = True  # cookies there, but YouTube no longer accepts them
     except Exception as exc:
         log("account", exc)
-        out["error"] = str(exc)[:200]
+        out["error"] = short_error(exc)
     return out
 
 
 def cmd_signout(req):
-    try:
-        os.remove(COOKIES)
-    except FileNotFoundError:
-        pass
+    global _cookie_gen
+    with _cookie_lock:
+        _cookie_gen += 1
+        try:
+            os.remove(COOKIES)
+        except FileNotFoundError:
+            pass
     return {"signed_in": False}
 
 
@@ -1302,25 +1543,22 @@ class SigninHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
         log("signin page: POST from", self.client_address[0], "bytes", length)
-        if length > 2 * 1024 * 1024:
+        if not 0 <= length <= 2 * 1024 * 1024:
             self.page('<p class="err">That file is too big for a cookie file.</p>', 413)
             return
         fields = parse_multipart(self.rfile.read(length), self.headers.get("Content-Type"))
         raw = (fields.get("file") or b"").strip() or (fields.get("text") or b"").strip()
         text = clean_cookies(raw.decode("utf-8", "replace"))
-        if not re.search(r"youtube\.com\t.*\t(SAPISID|__Secure-3PAPISID)\t", text):
+        if not SIGNED_IN.search(text):
             log("signin page: rejected, no SAPISID (%d cookie lines kept)" % (text.count("\n") - 1))
             self.page('<p class="err">No signed-in YouTube cookies found (SAPISID). '
                       'Export them while signed in to youtube.com.</p>')
             return
-        os.makedirs(CONFIG_DIR, exist_ok=True)
-        tmp = COOKIES + ".part"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(text)
-        os.replace(tmp, COOKIES)
-        global _cookies_rejected
-        _cookies_rejected = False
+        global _cookies_rejected, _cookie_gen
+        with _cookie_lock:
+            save_cookies(text)
+            _cookie_gen += 1
+            _cookies_rejected = False
         log("signin page: saved %d cookie lines" % (text.count("\n") - 1))
         self.page('<p class="ok">Signed in. You can close this page.</p>')
         send({"ev": "signed_in"})
@@ -1350,12 +1588,18 @@ def lan_addresses():
 
 def cmd_signin_start(req):
     global _signin_server
+    addrs = lan_addresses()
+    if not addrs:
+        raise RuntimeError("No network: connect to Wi-Fi first")
     with _signin_lock:
         if _signin_server is None:
-            srv = ThreadingServer(("0.0.0.0", SIGNIN_PORT), SigninHandler)
+            try:
+                srv = ThreadingServer(("0.0.0.0", SIGNIN_PORT), SigninHandler)
+            except OSError as exc:
+                log("signin page:", exc)
+                raise RuntimeError("Port %d is taken by another program" % SIGNIN_PORT)
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             _signin_server = srv
-    addrs = lan_addresses()
     return {"urls": ["http://%s:%d/" % (a, SIGNIN_PORT) for a in addrs]}
 
 
@@ -1430,6 +1674,7 @@ def run(req):
 
 
 def main():
+    clear_lent_cookies()
     send({"ev": "ready", "engine": YTDLP_VERSION, "import_error": IMPORT_ERROR, "signed_in": signed_in()})
     for line in sys.stdin:
         line = line.strip()
@@ -1440,6 +1685,7 @@ def main():
         except ValueError:
             continue
         threading.Thread(target=run, args=(req,), daemon=True).start()
+    clear_lent_cookies()
 
 
 if __name__ == "__main__":
