@@ -110,8 +110,9 @@ bool load_application_config(const std::string& path,
     return true;
 }
 
-bool save_application_config(const std::string& path,
-                             const ApplicationConfig& config,
+bool save_application_option(const std::string& path,
+                             const std::string& key,
+                             bool value,
                              std::string& error) {
     error.clear();
 
@@ -136,40 +137,40 @@ bool save_application_config(const std::string& path,
     std::vector<std::string> updated;
     bool in_application_section = false;
     bool found_application_section = false;
-    bool wrote_dark_mode = false;
-    const std::string dark_mode_line = config.dark_mode ? "dark_mode=yes" : "dark_mode=no";
+    bool written = false;
+    const std::string option = key + (value ? "=yes" : "=no");
 
     for (const auto& current_line : lines) {
         const auto normalized = trim(current_line);
         const bool section_header = normalized.size() >= 2 && normalized.front() == '[' &&
                                     normalized.back() == ']';
         if (section_header) {
-            if (in_application_section && !wrote_dark_mode) {
-                updated.push_back(dark_mode_line);
-                wrote_dark_mode = true;
+            if (in_application_section && !written) {
+                updated.push_back(option);
+                written = true;
             }
             in_application_section = is_section(current_line, "application");
             found_application_section = found_application_section || in_application_section;
         }
 
-        if (in_application_section && is_key(current_line, "dark_mode")) {
-            if (!wrote_dark_mode) {
-                updated.push_back(dark_mode_line);
-                wrote_dark_mode = true;
+        if (in_application_section && is_key(current_line, key)) {
+            if (!written) {
+                updated.push_back(option);
+                written = true;
             }
             continue;
         }
         updated.push_back(current_line);
     }
 
-    if (!wrote_dark_mode) {
-        if (!updated.empty() && !updated.back().empty()) {
-            updated.emplace_back();
-        }
+    if (!written) {
         if (!found_application_section) {
+            if (!updated.empty() && !updated.back().empty()) {
+                updated.emplace_back();
+            }
             updated.emplace_back("[application]");
         }
-        updated.push_back(dark_mode_line);
+        updated.push_back(option);
     }
 
     // Write a temp file, fsync it, then rename it over the config: a power

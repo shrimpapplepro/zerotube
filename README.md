@@ -21,7 +21,7 @@ ZeroTube is an unofficial personal app. It is not made by or affiliated with Goo
 | | `D` | download the highlighted video (pick a quality: `OK` or `1`-`5`) |
 | | `Esc` | leave search results / a list opened from Account |
 | Player | `OK` or `Space` | pause / play (at the end: replay) |
-| | `Z`/`C` (←/→) | back / forward 10 s |
+| | `Z`/`C` (←/→) | back / forward 10 s; hold it to run through the video, faster and faster |
 | | `F`/`X` (↑/↓) | volume |
 | | `Esc` | back to the list |
 | Account | `OK` | open History, Watch later, Liked videos; sign in or out |
@@ -64,7 +64,8 @@ only). *Sign out* deletes the file.
 
 New versions come through the CardputerZero's Store. ZeroTube looks at the store's public file list
 on GitHub once a day at most and says so in the bottom line when there is a newer one; it sends
-nothing about you. To turn that off, put this in `~/.config/zerotube/zerotube.conf`:
+nothing about you. Press `N` while it shows and it never does that again (`N` on the Account tab
+turns it back on). That is this line in `~/.config/zerotube/zerotube.conf`:
 
 ```ini
 [application]

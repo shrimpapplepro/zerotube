@@ -31,6 +31,10 @@ constexpr int kTrackX = 10;
 constexpr int kTrackW = kW - 20;
 constexpr uint32_t kSpinnerMs = 1500;  // a hiccup shorter than this is not worth a word
 constexpr uint32_t kStallMs = 8000;
+constexpr uint32_t kHoldMs = 400;      // let go before that and it was a press
+constexpr double kRunSpeed = 20;       // seconds of video per second at first; doubles every second...
+constexpr double kRunAllIn = 12;       // ...until the whole video would take so many seconds
+constexpr uint32_t kLookMs = 60;       // and a look at where it is, this often at most
 constexpr const char* kSlowHint = "Slow connection. Downloaded videos play offline: Account (3) > Downloads";
 
 // Appended to an error when it smells like the network.
@@ -61,6 +65,7 @@ std::string clock_text(double seconds) {
 
 // For all videos until the app closes: whoever turns one down means the next too.
 int g_volume = 100;
+bool g_knows_hold = false;  // has held Z or C, or was told
 
 void plain(lv_obj_t* obj) {
     lv_obj_remove_style_all(obj);
@@ -81,6 +86,7 @@ PlayerScreen::PlayerScreen(viewmodel::BaseViewModel& view_model, app::AssetManag
     : BaseScreen(view_model, assets) {
     init();
     platform::set_screen_key_handler(key_handler, this);
+    platform::set_key_hold_listener(hold_listener, this);
     timer_ = lv_timer_create(tick_cb, 15, this);
     resolve();
 }
@@ -88,6 +94,7 @@ PlayerScreen::PlayerScreen(viewmodel::BaseViewModel& view_model, app::AssetManag
 PlayerScreen::~PlayerScreen() {
     if (timer_) lv_timer_delete(timer_);
     platform::clear_screen_key_handler(this);
+    platform::clear_key_hold_listener(this);
     net::YouTube::instance().set_playing(false);
     player_.stop();
     lv_image_cache_drop(&frame_dsc_);
@@ -104,6 +111,8 @@ void PlayerScreen::build_content(lv_obj_t* content) {
     const lv_font_t* f_time = load("inter-medium.ttf", 10, &lv_font_montserrat_12);
     const lv_font_t* f_icon = load("Phosphor-Fill.ttf", 30, &lv_font_montserrat_28);
     const lv_font_t* f_status = load("inter-semibold.ttf", 13, &lv_font_montserrat_14);
+    const lv_font_t* f_run = load("inter-semibold.ttf", 16, &lv_font_montserrat_16);
+    const lv_font_t* f_run_icon = load("Phosphor-Fill.ttf", 16, &lv_font_montserrat_16);
 
     lv_obj_set_style_bg_color(content, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(content, LV_OPA_COVER, 0);
@@ -197,6 +206,17 @@ void PlayerScreen::build_content(lv_obj_t* content) {
     lv_obj_align(toast_, LV_ALIGN_TOP_RIGHT, -8, 42);
     lv_obj_add_flag(toast_, LV_OBJ_FLAG_HIDDEN);
 
+    bubble_ = lv_obj_create(content);
+    plain(bubble_);
+    lv_obj_set_style_bg_color(bubble_, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(bubble_, LV_OPA_80, 0);
+    lv_obj_set_style_radius(bubble_, 8, 0);
+    bubble_icon_ = label(bubble_, f_run_icon, 0xffffff, view::ICON_FAST_FORWARD);
+    lv_obj_align(bubble_icon_, LV_ALIGN_LEFT_MID, 8, 0);
+    bubble_time_ = label(bubble_, f_run, 0xffffff, "");
+    lv_obj_align(bubble_time_, LV_ALIGN_LEFT_MID, 30, 0);
+    lv_obj_add_flag(bubble_, LV_OBJ_FLAG_HIDDEN);
+
     set_status("Loading", "", true);
     lv_obj_add_flag(bottom_, LV_OBJ_FLAG_HIDDEN);
 }
@@ -255,9 +275,61 @@ void PlayerScreen::open_stream() {
     player_.set_volume(g_volume);
 }
 
-void PlayerScreen::toast(const char* text) {
+void PlayerScreen::hold_listener(uint32_t key, bool down, void* user_data) {
+    static_cast<PlayerScreen*>(user_data)->on_hold(key, down);
+}
+
+void PlayerScreen::on_hold(uint32_t key, bool down) {
+    const int way = key == LV_KEY_RIGHT ? 1 : key == LV_KEY_LEFT ? -1 : 0;
+    if (!down && way != held_) return;  // another key came up
+    end_run();                          // let go, or another key went down
+    held_ = down ? way : 0;
+    held_since_ = lv_tick_get();
+}
+
+// Called on every tick: starts running once the key is held long enough, then
+// moves along.
+void PlayerScreen::run(const platform::MediaStatus& st) {
+    using State = platform::MediaStatus::State;
+    const uint32_t now = lv_tick_get();
+    if (st.state == State::Error || !error_.empty()) running_ = false;  // it broke off: there is nowhere to go
+    if (!running_) {
+        const bool can = error_.empty() && (st.state == State::Playing || st.state == State::Paused) && st.seekable &&
+                         st.duration > 0;
+        if (!held_ || !can || now - held_since_ < kHoldMs) return;
+        running_ = true;
+        run_plays_ = st.state == State::Playing;
+        run_at_ = st.position;
+        run_seen_ = -10;
+        run_since_ = run_tick_ = now;
+        run_looked_ = now - kLookMs;
+        g_knows_hold = true;
+        player_.set_paused(true);
+        lv_label_set_text(bubble_icon_, held_ > 0 ? view::ICON_FAST_FORWARD : view::ICON_REWIND);
+    }
+    const double top = std::max(10.0, st.duration / kRunAllIn);
+    const double speed = std::min(top, kRunSpeed * std::exp2((now - run_since_) / 1000.0));
+    run_at_ = std::clamp(run_at_ + held_ * speed * (now - run_tick_) / 1000.0, 0.0, st.duration);
+    run_tick_ = now;
+    // A file on the card is quick enough to show where it is; a stream only moves the bar.
+    if (!view_model().play_request().local_path.empty() && !st.seeking && now - run_looked_ >= kLookMs &&
+        std::fabs(run_at_ - run_seen_) >= 1) {
+        run_looked_ = now;
+        player_.glance(run_seen_ = run_at_);
+    }
+}
+
+void PlayerScreen::end_run() {
+    if (!running_) return;
+    running_ = false;
+    if (run_plays_) player_.play_from(run_at_);
+    else player_.seek_to(run_at_);
+    show_osd();
+}
+
+void PlayerScreen::toast(const char* text, uint32_t ms) {
     view::set_label_text_if_changed(toast_, text);
-    toast_until_ = lv_tick_get() + 1200;
+    toast_until_ = lv_tick_get() + ms;
     if (timer_) lv_timer_ready(timer_);
 }
 
@@ -275,6 +347,7 @@ void PlayerScreen::tick() {
     const int opens_in = waiting_ ? static_cast<int32_t>(opens_at_ - lv_tick_get()) : 0;  // ms
     if (waiting_ && opens_in <= 0) open_stream();
     const auto st = player_.status();
+    run(st);
 
     int w = 0, h = 0;
     if (player_.take_frame(frame_seq_, frame_pixels_, w, h)) {
@@ -330,15 +403,16 @@ void PlayerScreen::tick() {
     // Controls.
     const uint32_t now = lv_tick_get();
     const bool playing_ok = st.state == State::Playing || st.state == State::Paused || st.state == State::Ended;
-    const bool osd = resolving_ || !error_.empty() || st.state != State::Playing || st.seeking ||
+    const bool osd = running_ || resolving_ || !error_.empty() || st.state != State::Playing || st.seeking ||
                      static_cast<int32_t>(osd_until_ - now) > 0;
+    const double at = running_ ? run_at_ : st.position;
     view::set_visible_if_changed(top_, osd);
     view::set_visible_if_changed(bottom_, osd && playing_ok);
     if (osd && playing_ok) {
-        std::string t = clock_text(st.position);
+        std::string t = clock_text(at);
         if (st.duration > 0) t += " / " + clock_text(st.duration);
         view::set_label_text_if_changed(time_, t.c_str());
-        const int fw = st.duration > 0 ? static_cast<int>(std::lround(kTrackW * std::clamp(st.position / st.duration, 0.0, 1.0)))
+        const int fw = st.duration > 0 ? static_cast<int>(std::lround(kTrackW * std::clamp(at / st.duration, 0.0, 1.0)))
                                        : 0;
         if (fw != fill_w_) {
             fill_w_ = fw;
@@ -346,8 +420,16 @@ void PlayerScreen::tick() {
             lv_obj_set_x(knob_, kTrackX + fw - 4);
         }
     }
-    const bool paused = st.state == State::Paused;
-    const bool ended = st.state == State::Ended;
+    if (running_) {
+        const std::string t = clock_text(at);
+        view::set_label_text_if_changed(bubble_time_, t.c_str());
+        const int w = 30 + 10 * static_cast<int>(t.size()) + 4;
+        lv_obj_set_size(bubble_, w, 24);
+        lv_obj_set_pos(bubble_, std::clamp(kTrackX + fill_w_ - w / 2, 4, kW - 4 - w), kH - 26 - 28);
+    }
+    view::set_visible_if_changed(bubble_, running_);
+    const bool paused = st.state == State::Paused && !running_;
+    const bool ended = st.state == State::Ended && !running_;
     view::set_visible_if_changed(center_icon_, (paused || ended) && error_.empty());
     if (paused || ended) {
         view::set_label_text_if_changed(center_icon_, ended ? view::ICON_ARROW_CLOCKWISE : view::ICON_PLAY);
@@ -355,7 +437,7 @@ void PlayerScreen::tick() {
     view::set_visible_if_changed(toast_, static_cast<int32_t>(toast_until_ - now) > 0);
 
     // Idle (paused, ended, failed): slow the poll right down.
-    const bool active = resolving_ || st.state == State::Playing || st.state == State::Opening || st.seeking ||
+    const bool active = running_ || resolving_ || st.state == State::Playing || st.state == State::Opening || st.seeking ||
                         static_cast<int32_t>(osd_until_ - now) > 0 || static_cast<int32_t>(toast_until_ - now) > 0;
     lv_timer_set_period(timer_, active ? 15 : 250);
 }
@@ -388,8 +470,17 @@ bool PlayerScreen::on_key(uint32_t key) {
             return true;
         case LV_KEY_LEFT:
         case LV_KEY_RIGHT:
-            if (st.seekable) player_.seek_by(key == LV_KEY_LEFT ? -10 : 10);
-            else toast("Live: no skipping");
+            if (!st.seekable) {
+                toast("Live: no skipping");
+            } else {
+                player_.seek_by(key == LV_KEY_LEFT ? -10 : 10);
+                presses_ = lv_tick_elaps(pressed_at_) < 1000 ? presses_ + 1 : 1;
+                pressed_at_ = lv_tick_get();
+                if (presses_ == 4 && !g_knows_hold) {
+                    toast("Hold the key to go faster", 3000);
+                    g_knows_hold = true;
+                }
+            }
             show_osd();
             return true;
         case LV_KEY_UP:

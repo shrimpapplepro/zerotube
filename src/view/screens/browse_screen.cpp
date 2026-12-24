@@ -148,6 +148,10 @@ struct BrowseState {
     std::string confirm_delete;  // vid that one more X deletes
     std::string flash;           // a short note in the hint line
     uint32_t flash_until = 0;
+    // reminders about new versions
+    std::string reminder;        // the one N answers, as long as it is what `flash` says
+    bool reminders = true;
+    std::function<bool(bool on)> reminders_changed;
 
     BrowseScreen* live = nullptr;
     // Requests made for the state (not a screen) are owned by this, which
@@ -378,6 +382,11 @@ std::string download_meta(const net::Video& v, uint32_t& color) {
     return out;
 }
 
+// Something is said in the hint line right now.
+bool flashing() {
+    return !S().flash.empty() && static_cast<int32_t>(S().flash_until - lv_tick_get()) > 0;
+}
+
 void flash(const std::string& text, uint32_t ms = 4000) {
     auto& s = S();
     s.flash = text;
@@ -483,7 +492,7 @@ BrowseScreen::BrowseScreen(viewmodel::BaseViewModel& view_model, app::AssetManag
     init();
     S().live = this;
     platform::set_screen_key_handler(key_handler, this);
-    platform::set_key_hold_listener(hold_listener);
+    platform::set_key_hold_listener(hold_listener, this);
     if (S().typing) platform::set_text_input_mode(true);
     BrowseScreen* self = this;
     listener_ = net::YouTube::instance().add_listener(alive_, [self](const net::YouTube::Json& ev) {
@@ -540,7 +549,7 @@ BrowseScreen::BrowseScreen(viewmodel::BaseViewModel& view_model, app::AssetManag
 }
 
 BrowseScreen::~BrowseScreen() {
-    platform::set_key_hold_listener(nullptr);
+    platform::clear_key_hold_listener(this);
     if (S().hold_timer) {
         lv_timer_delete(S().hold_timer);
         S().hold_timer = nullptr;
@@ -693,18 +702,35 @@ void BrowseScreen::set_hint(const std::string& text, bool flash) {
     view::set_label_text_if_changed(hint_, text.c_str());
 }
 
-bool BrowseScreen::show_note(const std::string& text) {
+bool BrowseScreen::show_reminder(const std::string& text) {
     auto& s = S();
-    const bool noted = !s.flash.empty() && static_cast<int32_t>(s.flash_until - lv_tick_get()) > 0;
-    if (!s.live || noted || s.typing || s.picker.open || s.signin || !s.confirm_delete.empty()) return false;
-    flash(text, 10000);
+    if (!s.live || flashing() || s.typing || s.picker.open || s.signin || !s.confirm_delete.empty()) return false;
+    s.reminder = text + "   N don't remind me again";
+    flash(s.reminder, 10000);
+    return true;
+}
+
+void BrowseScreen::set_reminders(bool on, std::function<bool(bool on)> changed) {
+    S().reminders = on;
+    S().reminders_changed = std::move(changed);
+}
+
+// N: off while a reminder shows, on again in the Account tab.
+bool BrowseScreen::on_reminder_key() {
+    auto& s = S();
+    const bool asked = s.reminders ? flashing() && s.flash == s.reminder
+                                   : current_list() < 0 && !s.signin && !s.picker.open;
+    if (!asked || !s.reminders_changed) return false;
+    s.reminders = !s.reminders;
+    if (!s.reminders_changed(s.reminders)) flash("Couldn't save that: it only counts until you leave");
+    else flash(s.reminders ? "Reminders about new versions are on" : "No more reminders. Back on: Account (3), then N");
     return true;
 }
 
 void BrowseScreen::update_hint() {
     auto& s = S();
     const char* text;
-    if (!s.flash.empty() && static_cast<int32_t>(s.flash_until - lv_tick_get()) > 0) {
+    if (flashing()) {
         set_hint(s.flash, true);
         return;
     }
@@ -730,7 +756,8 @@ void BrowseScreen::update_hint() {
         if (yt.engine_installed() && yt.engine_busy()) {
             std::snprintf(buf, sizeof(buf), "%s...", s.engine_step.c_str());
         } else if (yt.engine_installed()) {
-            std::snprintf(buf, sizeof(buf), "OK open   U update yt-dlp %s", yt.engine_version().c_str());
+            std::snprintf(buf, sizeof(buf), "OK open   U update yt-dlp %s%s", yt.engine_version().c_str(),
+                          s.reminders ? "" : "   N turn reminders on");
         } else {
             std::snprintf(buf, sizeof(buf), "OK install");
         }
@@ -1252,7 +1279,7 @@ const char* BrowseScreen::logo_name() {
     return std::string(APP_LAUNCHER_NAME) == "YouTube" ? "ZeroTube" : "YouTube";
 }
 
-void BrowseScreen::hold_listener(uint32_t key, bool down) {
+void BrowseScreen::hold_listener(uint32_t key, bool down, void*) {
     auto& s = S();
     if (key != 'y' && key != 'Y') return;
     if (!down) {
@@ -1429,6 +1456,7 @@ bool BrowseScreen::on_key(uint32_t key) {
     auto& s = S();
     auto& yt = net::YouTube::instance();
     if (s.typing) return on_search_key(key);
+    if ((key == 'n' || key == 'N') && on_reminder_key()) return true;
     if (s.picker.open) return on_picker_key(key);
 
     if (s.signin) {

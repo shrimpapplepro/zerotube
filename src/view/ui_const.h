@@ -68,6 +68,8 @@ constexpr const char* ICON_SPEAKER_X          = "\uE45C";
 constexpr const char* ICON_CLOCK_COUNTER      = "\uE1A0";
 constexpr const char* ICON_THUMBS_UP          = "\uE48E";
 constexpr const char* ICON_ARROW_CLOCKWISE    = "\uE036";
+constexpr const char* ICON_FAST_FORWARD       = "\uE6A6";
+constexpr const char* ICON_REWIND             = "\uE6A8";
 
 namespace color {
 

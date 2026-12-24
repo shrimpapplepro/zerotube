@@ -43,6 +43,7 @@ EscListener esc_listener = nullptr;
 uint32_t last_key = 0;
 bool last_key_pressed = false;
 KeyHoldListener key_hold_listener = nullptr;
+void* key_hold_user_data = nullptr;
 bool text_input_mode = false;
 
 #if !USE_DESKTOP
@@ -470,8 +471,8 @@ lv_indev_t* try_create_keypad(const char* path) {
 void drop_keypad(lv_indev_t* indev) {
     LV_LOG_USER("a keyboard was disconnected");
     auto* keypad = static_cast<EvdevKeypad*>(lv_indev_get_driver_data(indev));
-    if (keypad && keypad->state == LV_INDEV_STATE_PRESSED && key_hold_listener) {
-        key_hold_listener(keypad->key, false);
+    if (keypad && keypad->state == LV_INDEV_STATE_PRESSED) {
+        notify_key_hold(keypad->key, false);
     }
     lv_indev_delete(indev);  // evdev_delete_cb closes it and takes it off the list
     // Whatever was held on it is not coming back up.
@@ -646,12 +647,19 @@ void inject_key(uint32_t key) {
     dispatch_key(key);
 }
 
-void set_key_hold_listener(KeyHoldListener listener) {
+void set_key_hold_listener(KeyHoldListener listener, void* user_data) {
     key_hold_listener = listener;
+    key_hold_user_data = user_data;
+}
+
+void clear_key_hold_listener(void* user_data) {
+    if (key_hold_user_data != user_data) return;  // the next screen's by now
+    key_hold_listener = nullptr;
+    key_hold_user_data = nullptr;
 }
 
 void notify_key_hold(uint32_t key, bool down) {
-    if (key_hold_listener) key_hold_listener(key, down);
+    if (key_hold_listener) key_hold_listener(apply_arrow_aliases(key), down, key_hold_user_data);
 }
 
 void set_esc_listener(EscListener listener) {

@@ -98,6 +98,8 @@ void MediaPlayer::toggle_pause() {}
 void MediaPlayer::set_paused(bool) {}
 void MediaPlayer::seek_by(double) {}
 void MediaPlayer::seek_to(double) {}
+void MediaPlayer::glance(double) {}
+void MediaPlayer::play_from(double) {}
 void MediaPlayer::set_volume(int) {}
 void MediaPlayer::cycle_audio_track() {}
 void MediaPlayer::cycle_subtitle() {}
@@ -460,12 +462,17 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
     std::atomic<bool> paused{false};
     std::mutex control_mutex;
     std::atomic<bool> request{false};  // something below is waiting for the demuxer
-    bool seek_requested = false;
-    double seek_target = 0;
+    struct Skip {
+        double to = -1;      // seconds; below 0: none
+        bool rough = false;  // the nearest whole picture will do
+        bool play = false;   // unpause once it is there
+    };
+    Skip wanted, running;  // asked for; being carried out, which takes a while on a network
     int audio_switch_to = -1;  // stream index, -1 none pending
     int subtitle_switch_to = INT_MIN;  // subtitle_tracks index (-1 off), INT_MIN none pending
     std::atomic<int> serial{0};
     std::atomic<double> video_skip_until{-1};
+    std::atomic<bool> glancing{false};  // the last skip wanted one picture, not what follows it
     std::atomic<double> audio_skip_until{-1};
     std::atomic<int> volume{100};
 
@@ -796,8 +803,7 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
 
         if (start_at > 0.5 && info.duration > start_at + 1) {
             std::lock_guard<std::mutex> lock(control_mutex);
-            seek_requested = true;
-            seek_target = start_at;
+            wanted.to = start_at;
             request = true;
         }
 
@@ -932,8 +938,7 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
 
     void handle_requests(AVFormatContext* ic) {
         if (!request) return;
-        bool do_seek = false;
-        double target = 0;
+        Skip skip;
         int switch_to = -1;
         int sub_to = INT_MIN;
         {
@@ -944,36 +949,26 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
             if (sub_to != INT_MIN) {
                 select_subtitle(sub_to);
                 // Embedded cues already demuxed are gone: re-read from here.
-                if (sstream >= 0 && !seek_requested) {
-                    seek_requested = true;
-                    seek_target = position_now();
-                }
+                if (sstream >= 0 && wanted.to < 0) wanted.to = position_now();
             }
             if (audio_switch_to >= 0) {
                 switch_to = audio_switch_to;
                 audio_switch_to = -1;
             }
-            if (seek_requested || switch_to >= 0) {
-                do_seek = true;
-                target = seek_requested ? seek_target : position_now();
-                seek_requested = false;
-            }
+            if (switch_to >= 0 && wanted.to < 0) wanted.to = position_now();
+            skip = running = wanted;
+            wanted = {};
         }
         if (switch_to >= 0) astream = switch_to;  // run_audio reopens its decoder on the new serial
-        if (!do_seek) return;
+        if (skip.to < 0) return;
 
-        {
-            std::lock_guard<std::mutex> lock(status_mutex);
-            st.seeking = true;
-            if (st.state == MediaStatus::State::Ended) st.state = paused ? MediaStatus::State::Paused : MediaStatus::State::Playing;
-        }
-        const double pts = target + start_offset;
+        const double pts = skip.to + start_offset;
         const auto ts = static_cast<std::int64_t>(pts * AV_TIME_BASE);
         lost = false;
         for (AVFormatContext* c : {ic, ainput.ic}) {
             if (c && c->pb) c->pb->error = 0;  // it sticks otherwise
         }
-        reader.seconds = audio_reader.seconds = target;
+        reader.seconds = audio_reader.seconds = skip.to;
         // Land on the keyframe at or before the target, then decode forward to it.
         if (avformat_seek_file(ic, -1, INT64_MIN, ts, ts, 0) < 0) {
             avformat_seek_file(ic, -1, INT64_MIN, ts, INT64_MAX, AVSEEK_FLAG_ANY);
@@ -986,9 +981,14 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
         vq.flush();
         aq.flush();
         demux_eof = false;
-        if (vstream >= 0) video_done = false;
-        if (astream >= 0) audio_done = false;
-        video_skip_until = pts;
+        {
+            std::lock_guard<std::mutex> lock(status_mutex);
+            if (vstream >= 0) video_done = false;
+            if (astream >= 0) audio_done = false;
+            st.seeking = true;  // until there is a picture (or a sound) from there
+        }
+        video_skip_until = skip.rough ? -1 : pts;
+        glancing = skip.rough;
         audio_skip_until = pts;
         {
             std::lock_guard<std::mutex> lock(sub_mutex);
@@ -1000,12 +1000,42 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
             // The audio thread re-anchors the clock on its first write.
             audio_started = false;
         }
+        {
+            std::lock_guard<std::mutex> lock(control_mutex);
+            if (running.play) set_paused(false);
+            running = {};
+        }
         poke();
     }
 
     double position_now() {
         const double c = clock_get();
         return std::isnan(c) ? 0 : std::max(0.0, c - start_offset);
+    }
+
+    // The latest wish counts. It keeps a promise to go on playing.
+    void skip(Skip skip) {
+        {
+            std::lock_guard<std::mutex> lock(status_mutex);
+            if (st.state == MediaStatus::State::Opening || st.state == MediaStatus::State::Error || !st.seekable) return;
+            if (st.duration > 0) skip.to = std::min(skip.to, st.duration - 0.5);
+            skip.to = std::max(0.0, skip.to);
+        }
+        {
+            std::lock_guard<std::mutex> lock(control_mutex);
+            skip.play = skip.play || wanted.play || running.play;
+            running.play = false;
+            wanted = skip;
+            request = true;
+        }
+        poke();
+    }
+    // How things are with the wishes counted as done.
+    Skip going() {
+        std::lock_guard<std::mutex> lock(control_mutex);
+        Skip s = wanted.to >= 0 ? wanted : running;
+        s.play = wanted.play || running.play;
+        return s;
     }
 
     void decode_subtitle(AVPacket* pkt, const AVStream* s) {
@@ -1125,6 +1155,8 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
         bool drained = false;
         double last_shown_at = 0;
         int window = 0, window_drops = 0;
+        bool catching_up = false;
+        double skipped_at = 0;
         const AVRational tb = input.ic->streams[vstream]->time_base;
         const double wait_start = now_s();
 
@@ -1163,17 +1195,29 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
                 else sleep_ms(static_cast<int>(std::clamp(ahead * 1000.0, 1.0, 20.0)));
             }
             const double late = clock_get() - pts;
-            ++window;
+            // After a skip it has to catch up: that says nothing about how fast
+            // this device decodes, unless it takes long.
+            if (late <= 0.1 || now_s() - skipped_at > 3) catching_up = false;
+            const bool counts = !catching_up && !paused;
+            if (counts) ++window;
             const bool showed_recently = now_s() - last_shown_at < 0.4;
             if (late > 0.1 && showed_recently) {
-                ++window_drops;
-                std::lock_guard<std::mutex> lock(status_mutex);
-                ++st.dropped_frames;
+                if (counts) {
+                    ++window_drops;
+                    std::lock_guard<std::mutex> lock(status_mutex);
+                    ++st.dropped_frames;
+                }
             } else {
                 publish(frame, sws);
                 last_shown_at = now_s();
-                std::lock_guard<std::mutex> lock(status_mutex);
-                st.seeking = false;
+                {
+                    std::lock_guard<std::mutex> lock(status_mutex);
+                    if (current == serial) st.seeking = false;
+                }
+                // Don't decode on to the exact place for a mere glance.
+                while (glancing && paused && !abort && current == serial) {
+                    nap(500, [&] { return !paused || current != serial; });
+                }
             }
             if (window >= 48) {
                 // Dropping more than ~1 frame in 6: take a decoder shortcut.
@@ -1198,6 +1242,7 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
             if (r < 0) break;
             hold_clock(r == 0 && starved());
             if (r == 0) {
+                const int at = serial;
                 if (!video_done && vq.eof_and_empty()) {
                     // End of file: flush out the decoder's last frames (none
                     // when the last seek brought nothing).
@@ -1209,7 +1254,11 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
                         }
                     }
                     drained = true;
-                    video_done = true;
+                    std::lock_guard<std::mutex> lock(status_mutex);
+                    if (at == serial) {  // else it is already on its way somewhere else
+                        video_done = true;
+                        st.seeking = false;  // the sound can be longer than the picture
+                    }
                 }
                 continue;
             }
@@ -1223,6 +1272,9 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
                 drained = false;
                 video_done = false;
                 last_shown_at = 0;
+                catching_up = true;
+                skipped_at = now_s();
+                window = window_drops = 0;
             }
             avcodec_send_packet(vdec, p.pkt);
             av_packet_free(&p.pkt);
@@ -1343,6 +1395,7 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
             if (r < 0) break;
             hold_clock(r == 0 && starved());
             if (r == 0) {
+                const int at = serial;
                 if (!audio_done && aq.eof_and_empty()) {
                     if (current == serial && !drained && adec) {
                         avcodec_send_packet(adec, nullptr);
@@ -1352,7 +1405,8 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
                         }
                     }
                     drained = true;
-                    audio_done = true;
+                    std::lock_guard<std::mutex> lock(status_mutex);
+                    if (at == serial) audio_done = true;
                 }
                 continue;
             }
@@ -1429,43 +1483,29 @@ void MediaPlayer::stop() {
 
 void MediaPlayer::toggle_pause() {
     if (!impl_) return;
-    set_paused(!impl_->paused);
+    set_paused(!impl_->paused || impl_->going().play);
 }
 
 void MediaPlayer::set_paused(bool paused) {
     if (!impl_) return;
-    impl_->set_paused(paused);
+    {
+        std::lock_guard<std::mutex> lock(impl_->control_mutex);
+        impl_->wanted.play = impl_->running.play = false;
+        impl_->set_paused(paused);
+    }
     impl_->poke();
 }
 
-void MediaPlayer::seek_by(double seconds) {
-    if (!impl_) return;
-    double base;
-    {
-        std::lock_guard<std::mutex> lock(impl_->control_mutex);
-        base = impl_->seek_requested ? impl_->seek_target : impl_->position_now();
-    }
-    seek_to(base + seconds);
-}
-
+// Quick presses add up: position is where the last one is going.
+void MediaPlayer::seek_by(double seconds) { seek_to(status().position + seconds); }
 void MediaPlayer::seek_to(double seconds) {
-    if (!impl_) return;
-    double duration;
-    {
-        std::lock_guard<std::mutex> lock(impl_->status_mutex);
-        duration = impl_->st.duration;
-        if (impl_->st.state == MediaStatus::State::Opening || impl_->st.state == MediaStatus::State::Error) return;
-        if (!impl_->st.seekable) return;
-    }
-    if (duration > 0) seconds = std::min(seconds, std::max(0.0, duration - 0.5));
-    seconds = std::max(0.0, seconds);
-    {
-        std::lock_guard<std::mutex> lock(impl_->control_mutex);
-        impl_->seek_requested = true;
-        impl_->seek_target = seconds;
-        impl_->request = true;
-    }
-    impl_->poke();
+    if (impl_) impl_->skip({seconds, false, false});
+}
+void MediaPlayer::glance(double seconds) {
+    if (impl_) impl_->skip({seconds, true, false});
+}
+void MediaPlayer::play_from(double seconds) {
+    if (impl_) impl_->skip({seconds, false, true});
 }
 
 void MediaPlayer::set_volume(int percent) {
@@ -1510,8 +1550,10 @@ MediaStatus MediaPlayer::status() const {
     out.volume = impl_->volume;
     if (out.state == MediaStatus::State::Playing || out.state == MediaStatus::State::Paused ||
         out.state == MediaStatus::State::Ended) {
+        const auto skip = impl_->going();
         const double c = impl_->clock_get();
-        out.position = std::isnan(c) ? 0 : std::max(0.0, c - impl_->start_offset);
+        out.position = skip.to >= 0 ? skip.to : std::isnan(c) ? 0 : std::max(0.0, c - impl_->start_offset);
+        out.seeking = out.seeking || skip.to >= 0;
         if (out.duration > 0) out.position = std::min(out.position, out.duration);
         const bool done = impl_->demux_eof && (impl_->vstream < 0 || impl_->video_done) &&
                           (impl_->astream < 0 || impl_->audio_done);
@@ -1523,7 +1565,7 @@ MediaStatus MediaPlayer::status() const {
             out.state = MediaStatus::State::Ended;
             if (out.duration > 0 && !impl_->is_image_) out.position = out.duration;
         } else {
-            out.state = impl_->paused ? MediaStatus::State::Paused : MediaStatus::State::Playing;
+            out.state = impl_->paused && !skip.play ? MediaStatus::State::Paused : MediaStatus::State::Playing;
         }
         if (!std::isnan(c)) out.subtitle = impl_->current_subtitle(c);
     }

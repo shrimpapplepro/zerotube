@@ -32,10 +32,13 @@ void attach_key_router(lv_indev_t* indev);
 // Called on the Esc key's press (true) and release (false), device only.
 using EscListener = void (*)(bool down);
 void set_esc_listener(EscListener listener);
-// Every decoded key's press (true) and release (false), for holds. The device
-// reports both; the simulator only what notify_key_hold() is given.
-using KeyHoldListener = void (*)(uint32_t key, bool down);
-void set_key_hold_listener(KeyHoldListener listener);
+// Every key's press (true, before the screen handler gets it) and release
+// (false), for holds; F/Z/X/C steer here too. The device reports both, the
+// simulator only what notify_key_hold() is given. Registered and cleared by
+// user_data, like the screen key handler below.
+using KeyHoldListener = void (*)(uint32_t key, bool down, void* user_data);
+void set_key_hold_listener(KeyHoldListener listener, void* user_data);
+void clear_key_hold_listener(void* user_data);
 void notify_key_hold(uint32_t key, bool down);
 
 // Text entry claims the letter keys. While this is on, F/Z/X/C stay letters;

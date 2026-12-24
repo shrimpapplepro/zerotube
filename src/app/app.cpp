@@ -116,6 +116,17 @@ std::string writable_config_path() {
 #endif
 }
 
+bool save_option(const std::string& path, const std::string& key, bool value) {
+    std::string error;
+    const bool saved = save_application_option(path, key, value, error);
+    if (saved) {
+        LOG_INFO("saved config: {} ({}={})", path, key, value ? "yes" : "no");
+    } else {
+        LOG_WARN("failed to save config {}: {}", path, error);
+    }
+    return saved;
+}
+
 void persist_dark_mode_observer(lv_observer_t* observer, lv_subject_t* subject) {
     auto* persistence = static_cast<DarkModePersistence*>(lv_observer_get_user_data(observer));
     if (!persistence) {
@@ -127,16 +138,7 @@ void persist_dark_mode_observer(lv_observer_t* observer, lv_subject_t* subject) 
     }
     persistence->last_dark_mode = dark_mode;
 
-    ApplicationConfig config;
-    config.dark_mode = dark_mode;
-    std::string error;
-    if (save_application_config(persistence->config_path, config, error)) {
-        LOG_INFO("saved config: {} (dark_mode={})",
-                 persistence->config_path,
-                 config.dark_mode ? "yes" : "no");
-    } else {
-        LOG_WARN("failed to save config {}: {}", persistence->config_path, error);
-    }
+    save_option(persistence->config_path, "dark_mode", dark_mode);
 }
 
 #if !USE_DESKTOP
@@ -395,8 +397,12 @@ int Application::run() {
 
     StoreUpdate store_update({"ZeroTube", "zerotube", APP_VERSION,
                               (std::filesystem::path(user_config_path).parent_path() / "update.state").string(),
-                              screen::BrowseScreen::show_note});
+                              screen::BrowseScreen::show_reminder});
     if (config.update_check) store_update.start();
+    screen::BrowseScreen::set_reminders(config.update_check, [&](bool on) {
+        if (on) store_update.start();
+        return save_option(user_config_path, "update_check", on);
+    });
 
     bool running = true;
     auto* quit_observer = lv_subject_add_observer(view_model.quit_requested_subject(),

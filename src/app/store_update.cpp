@@ -182,7 +182,7 @@ bool StoreUpdate::tick() {
         }
     }
     if (known_.empty() || !a_day_since(told_at_)) return false;
-    if (!options_.show(options_.name + " " + known_ + " is out. Open the Store to update it.")) return true;
+    if (!options_.show(options_.name + " " + known_ + " is in the Store")) return true;
     told_at_ = now();
     save();
     return false;

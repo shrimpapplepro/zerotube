@@ -53,7 +53,7 @@ struct MediaStatus {
     double position = 0;  // seconds
     double duration = 0;  // 0 when unknown (a live stream)
     bool seekable = true;  // false for a live stream
-    bool seeking = false;
+    bool seeking = false;  // position is where it is going
     bool buffering = false;  // playing, but the network is behind: the clock stands still
     int volume = 100;     // percent, 0..150
 
@@ -94,6 +94,11 @@ public:
     void set_paused(bool paused);
     void seek_by(double seconds);
     void seek_to(double seconds);
+    // Running through a paused video with a key held: glance() shows the
+    // nearest whole picture, which is quick; play_from() goes on from there,
+    // without a sound from the old place first.
+    void glance(double seconds);
+    void play_from(double seconds);
     void set_volume(int percent);
     void cycle_audio_track();
     void cycle_subtitle();

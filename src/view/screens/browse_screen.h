@@ -8,6 +8,7 @@
 
 #include "base_screen.h"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -32,15 +33,18 @@ public:
     // A download moved on: redraw its row, or the body when its state changed.
     void download_changed(const std::string& vid, bool structural);
     void refresh_hint() { if (hint_) update_hint(); }
-    // A note in the hint line. False when the lists are not on the screen, or it says something else.
-    static bool show_note(const std::string& text);
+    // The reminder about a new version, in the hint line; N answers it with "never again". False
+    // when the lists are not on the screen, or the line says something else.
+    static bool show_reminder(const std::string& text);
+    // Whether reminders are on, and what to call when N changes that (false: could not save it).
+    static void set_reminders(bool on, std::function<bool(bool on)> changed);
 
 protected:
     void build_content(lv_obj_t* content) override;
 
 private:
     static bool key_handler(uint32_t key, void* user_data);
-    static void hold_listener(uint32_t key, bool down);
+    static void hold_listener(uint32_t key, bool down, void* user_data);
     static const char* logo_name();
     static bool logo_alt_;
     bool on_key(uint32_t key);
@@ -48,6 +52,7 @@ private:
     bool on_account_key(uint32_t key);
     bool on_picker_key(uint32_t key);
     bool on_downloads_key(uint32_t key);
+    bool on_reminder_key();
 
     void build_header(lv_obj_t* parent);
     void update_header();
