@@ -31,6 +31,7 @@ struct Video {
     int pct = 0;
     int height = 0;        // quality picked, 0 = whatever YouTube had
     long long size = 0;    // bytes (expected, while downloading)
+    bool offline = false;  // downloading, but the connection is gone: it keeps trying
 };
 
 Video parse_video(const nlohmann::json& j);

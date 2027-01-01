@@ -18,7 +18,7 @@ ZeroTube is an unofficial personal app. It is not made by or affiliated with Goo
 | | `OK` | play the video now |
 | | `S` | search (type, `OK` to search, `Esc` to cancel) |
 | | `R` | reload the list |
-| | `D` | download the highlighted video (pick a quality: `OK` or `1`-`5`) |
+| | `D` | download the highlighted video (pick a quality: arrows and `OK`, or `1`-`8`) |
 | | `Esc` | leave search results / a list opened from Account |
 | Player | `OK` or `Space` | pause / play (at the end: replay) |
 | | `Z`/`C` (←/→) | back / forward 10 s; hold it to run through the video, faster and faster |
@@ -26,7 +26,7 @@ ZeroTube is an unofficial personal app. It is not made by or affiliated with Goo
 | | `Esc` | back to the list |
 | Account | `OK` | open History, Watch later, Liked videos; sign in or out |
 | | `U` | update yt-dlp |
-| Downloads | `OK` | play offline (a failed or stopped one: try again) |
+| Downloads | `OK` | play offline, up to 720p (a failed or stopped one: try again) |
 | | `Ctrl`+`Del` twice | delete (or cancel a download in progress) |
 | | `D` | resume a stopped or failed download |
 
@@ -37,11 +37,22 @@ Downloads** lists them with their progress, and plays them without any internet.
 plain MP4s in `~/Videos/zerotube/` (your xdg-user-dirs Videos folder), named
 `<title> [<video id>].mp4`, so other players and file managers see them too.
 
-Downloading is slow on the CardputerZero's Wi-Fi, and the player shows **240p** whatever the
-file holds, so 240p (the default) is the size to pick unless you want the file for another
-screen. Downloads run one at a time; quitting the app stops one, and `D` on it later carries on
-where it stopped. When the connection is bad (a list won't load, a video keeps buffering)
-ZeroTube points you to your downloads.
+Every size YouTube has is there, from 144p up to 2160p (4K). ZeroTube plays them up to **720p**,
+but the screen shows no more than 240p, so 240p (the default) is the one to pick for watching on
+the CardputerZero. 1080p and more are for watching somewhere else: copy them from
+`Videos/zerotube` to a phone, a computer or a TV.
+
+| Quality | On the CardputerZero | The file |
+| --- | --- | --- |
+| 144p - 720p | plays | H.264, plays everywhere |
+| 1080p | for another device | H.264, plays everywhere |
+| 1440p, 2160p | for another device | AV1 (VP9 where there is no AV1): newer phones, computers and TVs, or VLC |
+
+On good Wi-Fi 1 GB takes 5 to 8 minutes, and joining picture and sound at the end takes 2 more;
+until that is done the file needs its size twice on the card. Downloads run one at a time;
+quitting the app stops one, and `D` on it later carries on where it stopped. When the Wi-Fi goes
+away in the middle it keeps trying for ten minutes or more. When the connection is bad (a list
+won't load, a video keeps buffering) ZeroTube points you to your downloads.
 
 Hold `Esc` to leave the app, as everywhere on the CardputerZero.
 
@@ -84,8 +95,10 @@ yt-dlp is separate: `U` on the Account tab updates it.
   imports [yt-dlp](https://github.com/yt-dlp/yt-dlp) once and answers JSON lines on
   stdin/stdout: search, feeds, account, resolving a video, thumbnails (into tmpfs, not the SD
   card), downloads, and the sign-in page.
-- **Downloads** are yt-dlp with 4 MB ranged requests (the same throttling dodge as the proxy),
-  H.264 + AAC at the chosen height, joined into one MP4 by the system's `ffmpeg`. Partial files
+- **Downloads** are yt-dlp with 10 MB ranged requests (the same throttling dodge as the proxy),
+  joined into one MP4 by the system's `ffmpeg`. The sizes go by YouTube's own names, because a
+  film in cinema shape is 1920x804 and still 1080p. H.264 + AAC up to 1080p, where YouTube's
+  H.264 ends; AV1 above that, about half the size of VP9. HDR only if there is no SDR. Partial files
   wait in `~/Videos/zerotube/.partial`; what the files don't say (channel, quality, unfinished
   downloads) is in `~/.local/share/zerotube/downloads.json`, with the thumbnails beside it.
 - **A loopback proxy** in the helper feeds FFmpeg. googlevideo throttles a stream fetched in

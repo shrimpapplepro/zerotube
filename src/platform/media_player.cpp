@@ -88,7 +88,7 @@ struct MediaPlayer::Impl {
 
 MediaPlayer::MediaPlayer() : impl_(std::make_shared<Impl>()) {}
 MediaPlayer::~MediaPlayer() = default;
-void MediaPlayer::open(const std::string&, int, int, FrameFormat, const std::string&, double, const std::string&) {
+void MediaPlayer::open(const std::string&, int, int, FrameFormat, const std::string&, double, const std::string&, int) {
     impl_->status = MediaStatus{};
     impl_->status.state = MediaStatus::State::Error;
     impl_->status.error = "Playback needs FFmpeg, which this build does not have";
@@ -451,6 +451,7 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
     int max_w = 320, max_h = 170;
     FrameFormat format = FrameFormat::XRGB8888;
     double start_at = 0;
+    int max_pixels = 0;
 
     std::atomic<bool> abort{false};
 
@@ -701,6 +702,14 @@ struct MediaPlayer::Impl : std::enable_shared_from_this<MediaPlayer::Impl> {
         // Video decoder (also used once for cover art).
         if (vstream >= 0) {
             const AVStream* s = ic->streams[vstream];
+            if (max_pixels > 0 && !cover && !is_image_ && s->codecpar->width * s->codecpar->height > max_pixels) {
+                {
+                    std::lock_guard<std::mutex> lock(status_mutex);
+                    st.too_big = true;
+                }
+                fail(std::to_string(s->codecpar->width) + "x" + std::to_string(s->codecpar->height));
+                return;
+            }
             const AVCodec* codec = avcodec_find_decoder(s->codecpar->codec_id);
             vdec = codec ? avcodec_alloc_context3(codec) : nullptr;
             if (vdec && avcodec_parameters_to_context(vdec, s->codecpar) >= 0) {
@@ -1453,7 +1462,8 @@ MediaPlayer::~MediaPlayer() {
 }
 
 void MediaPlayer::open(const std::string& location, int max_width, int max_height, FrameFormat format,
-                       const std::string& subtitle_location, double start_at, const std::string& audio_location) {
+                       const std::string& subtitle_location, double start_at, const std::string& audio_location,
+                       int max_pixels) {
     stop();
     av_log_set_level(AV_LOG_ERROR);
     auto impl = std::make_shared<Impl>();
@@ -1464,6 +1474,7 @@ void MediaPlayer::open(const std::string& location, int max_width, int max_heigh
     impl->max_h = max_height;
     impl->format = format;
     impl->start_at = start_at;
+    impl->max_pixels = max_pixels;
     impl->st.state = MediaStatus::State::Opening;
     impl_ = impl;
     // Detached: an SMB read can block for its whole timeout, and the UI must

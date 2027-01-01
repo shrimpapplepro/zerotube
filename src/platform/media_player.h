@@ -50,6 +50,7 @@ struct MediaTrack {
 struct MediaStatus {
     enum class State { Idle, Opening, Playing, Paused, Ended, Error } state = State::Idle;
     std::string error;
+    bool too_big = false;  // the error: a bigger picture than max_pixels (`error` is its size)
     double position = 0;  // seconds
     double duration = 0;  // 0 when unknown (a live stream)
     bool seekable = true;  // false for a live stream
@@ -84,10 +85,11 @@ public:
     // Starts playing `location` (a local path or smb:// URL) scaled to fit
     // max_width x max_height. Returns at once; status().state goes Opening ->
     // Playing or Error. `subtitle_location`, when set, is a sidecar .srt/.ass/
-    // .vtt loaded as an extra subtitle track (and selected).
+    // .vtt loaded as an extra subtitle track (and selected). A video of more
+    // than `max_pixels` (0: no limit) is refused before it takes any memory.
     void open(const std::string& location, int max_width, int max_height, FrameFormat format,
               const std::string& subtitle_location = "", double start_at = 0,
-              const std::string& audio_location = "");
+              const std::string& audio_location = "", int max_pixels = 0);
     void stop();
 
     void toggle_pause();

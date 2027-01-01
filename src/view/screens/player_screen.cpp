@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 
 namespace screen {
@@ -41,6 +43,18 @@ constexpr const char* kSlowHint = "Slow connection. Downloaded videos play offli
 std::string offline_hint(const std::string& error) {
     if (!net::looks_offline(error)) return "";
     return "\nDownloads play offline: Account (3)";
+}
+
+// Downloads play up to 720p, in any shape: 1280x720, 720x1280, a 1440x720
+// panorama. 1080p has more than this, also as 1080x1080 or in cinema shape.
+constexpr int kPlaysPixels = 1500 * 720;
+
+// The folder of a file, as people write it: ~/Videos/zerotube
+std::string folder_of(const std::string& path) {
+    std::string folder = std::filesystem::path(path).parent_path().string();
+    const char* home = std::getenv("HOME");
+    if (home && *home && folder.rfind(std::string(home) + "/", 0) == 0) folder.replace(0, std::strlen(home), "~");
+    return folder;
 }
 
 // Frames in the panel's own format: the CP0 renders RGB565, so a frame blits
@@ -242,7 +256,7 @@ void PlayerScreen::resolve() {
             return;
         }
         resolved_ = true;
-        player_.open(req.local_path, kW, kH, kFrameFormat, "", last_position_);
+        player_.open(req.local_path, kW, kH, kFrameFormat, "", last_position_, "", kPlaysPixels);
         player_.set_volume(g_volume);
         return;
     }
@@ -387,6 +401,11 @@ void PlayerScreen::tick() {
                    true);
     } else if (resolving_ || st.state == State::Opening || (resolved_ && st.state == State::Idle)) {
         set_status("Loading", stalled ? kSlowHint : "", true);
+    } else if (st.state == State::Error && st.too_big) {
+        error_ = st.error;
+        set_status("Play it on another device",
+                   ("This video is " + st.error + ". ZeroTube plays up to 720p.\nThe file is in " +
+                    folder_of(view_model().play_request().local_path) + "\nEsc back").c_str(), false);
     } else if (st.state == State::Error) {
         error_ = st.error;
         set_status("Playback stopped",

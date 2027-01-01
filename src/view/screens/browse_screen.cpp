@@ -109,8 +109,10 @@ struct Picker {
     std::vector<std::pair<int, long long>> options;  // height (0 = best there is), bytes
     int selected = 0;
 };
-constexpr int kPickerMax = 5;
+constexpr int kPickerRows = 4;  // in each of its two columns: up to 480p on the left, 720p and more on the right
+constexpr int kPickerMax = 2 * kPickerRows;
 constexpr int kScreenPlays = 240;  // what the player shows on the 320x170 panel
+constexpr int kPlaysUpTo = 720;    // bigger downloads are for another device (kPlaysPixels in player_screen.cpp)
 
 }  // namespace
 
@@ -352,13 +354,25 @@ std::string quality_name(int height) {
     return height > 0 ? std::to_string(height) + "p" : "Best";
 }
 
+// What the picker says about the highlighted quality (two lines at most).
+const char* picker_note(int height) {
+    if (height == 0) return "The best YouTube has for this video. Above 720p it only plays on another device.";
+    if (height < kScreenPlays) return "The quickest to download, but a little blurry on this screen.";
+    if (height == kScreenPlays) return "The size for this screen. Bigger ones hardly look better here.";
+    if (height <= kPlaysUpTo) return "Plays here too, but hardly looks better than 240p.";
+    return "Doesn't play here, only on another device: copy the file from Videos/zerotube.";
+}
+
 // The second line of a Downloads row, and its colour.
 std::string download_meta(const net::Video& v, uint32_t& color) {
     color = kMuted;
     const std::string q = quality_name(v.height);
     const std::string size = format_size(v.size);
     std::string out;
-    if (v.state == "downloading") {
+    if (v.state == "downloading" && v.offline) {
+        color = kRed;
+        out = "No connection, trying again  \xC2\xB7  " + std::to_string(v.pct) + "%";
+    } else if (v.state == "downloading") {
         color = kLink;
         out = "Downloading " + std::to_string(v.pct) + "%  \xC2\xB7  " + q;
         if (!size.empty()) out += "  \xC2\xB7  " + size;
@@ -380,6 +394,12 @@ std::string download_meta(const net::Video& v, uint32_t& color) {
         if (!size.empty()) out += (out.empty() ? "" : "  \xC2\xB7  ") + size;
     }
     return out;
+}
+
+// The highlighted download plays here; a bigger one is for another device.
+bool selected_plays(const ListState& l) {
+    return l.selected < 0 || l.selected >= static_cast<int>(l.items.size()) ||
+           l.items[static_cast<std::size_t>(l.selected)].height <= kPlaysUpTo;
 }
 
 // Something is said in the hint line right now.
@@ -729,7 +749,8 @@ bool BrowseScreen::on_reminder_key() {
 
 void BrowseScreen::update_hint() {
     auto& s = S();
-    const char* text;
+    static char buf[96];
+    const char* text = buf;
     if (flashing()) {
         set_hint(s.flash, true);
         return;
@@ -739,11 +760,14 @@ void BrowseScreen::update_hint() {
     if (s.typing) {
         text = "Type to search   OK search   Esc cancel";
     } else if (s.picker.open) {
-        text = s.picker.options.empty() ? "Esc cancel" : "OK download   1-5 pick   Esc cancel";
+        const auto n = static_cast<int>(s.picker.options.size());
+        if (n > 1) std::snprintf(buf, sizeof(buf), "OK download   1-%d pick   Esc cancel", n);
+        else text = n == 1 ? "OK download   Esc cancel" : "Esc cancel";
     } else if (list == kDownloads) {
         if (!s.confirm_delete.empty()) text = "Ctrl+Del again to delete   any other key keeps it";
         else if (s.lists[kDownloads].items.empty()) text = "Esc back";
-        else text = "OK play offline   Ctrl+Del delete   Esc back";
+        else if (selected_plays(s.lists[kDownloads])) text = "OK play offline   Ctrl+Del delete   Esc back";
+        else text = "For another device   Ctrl+Del delete   Esc back";
     } else if (s.signin) {
         text = "Esc stop signing in";
     } else if (current_list() >= 0 && !s.lists[current_list()].items.empty()) {
@@ -752,7 +776,6 @@ void BrowseScreen::update_hint() {
         if (s.tab == 2 && !s.in_search) text = "OK play   D download   R refresh   Esc back";
     } else if (s.tab == 2) {
         const auto& yt = net::YouTube::instance();
-        static char buf[96];
         if (yt.engine_installed() && yt.engine_busy()) {
             std::snprintf(buf, sizeof(buf), "%s...", s.engine_step.c_str());
         } else if (yt.engine_installed()) {
@@ -761,7 +784,6 @@ void BrowseScreen::update_hint() {
         } else {
             std::snprintf(buf, sizeof(buf), "OK install");
         }
-        text = buf;
     } else {
         text = "S search   1 2 3 tabs";
     }
@@ -982,6 +1004,7 @@ void BrowseScreen::select_row(int index, bool scroll) {
     } else if (scroll) {
         lv_obj_scroll_to_view(row, LV_ANIM_OFF);
     }
+    if (shown_list_ == kDownloads) update_hint();  // it depends on the row
 }
 
 void BrowseScreen::thumbnail_ready(const std::string& vid) {
@@ -1018,7 +1041,9 @@ void BrowseScreen::download_changed(const std::string& vid, bool structural) {
                 if (v.id != vid) continue;
                 uint32_t color = kMuted;
                 const std::string meta = download_meta(v, color);
-                view::set_label_text_if_changed(row.meta, meta.c_str());
+                if (view::set_label_text_if_changed(row.meta, meta.c_str())) {
+                    lv_obj_set_style_text_color(row.meta, lv_color_hex(color), 0);
+                }
             }
         }
     } else if (s.tab == 2 && current_list() < 0 && !s.picker.open && !s.signin) {
@@ -1059,17 +1084,18 @@ void BrowseScreen::build_picker() {
         lv_label_set_long_mode(d, LV_LABEL_LONG_WRAP);
         return;
     }
-    constexpr int kOptionH = 16;
-    int y = 20;
+    constexpr int kOptionW = (kW - 4) / 2;
+    constexpr int kOptionH = 18;
     for (std::size_t i = 0; i < p.options.size(); ++i) {
         const auto& [height, bytes] = p.options[i];
+        const int at = static_cast<int>(i);
         auto* r = lv_obj_create(body_);
         style_plain(r);
-        lv_obj_set_size(r, kW - 4, kOptionH);
-        lv_obj_set_pos(r, 2, y);
+        lv_obj_set_size(r, kOptionW, kOptionH);
+        lv_obj_set_pos(r, 2 + at / kPickerRows * kOptionW, 20 + at % kPickerRows * kOptionH);
         lv_obj_set_style_radius(r, 5, 0);
         style_selectable(r);
-        set_selected(r, static_cast<int>(i) == p.selected);
+        set_selected(r, at == p.selected);
         const std::string key = std::to_string(i + 1);
         auto* k = make_label(r, f_small_, kMuted, key.c_str());
         lv_obj_align(k, LV_ALIGN_LEFT_MID, 12, 0);
@@ -1078,22 +1104,12 @@ void BrowseScreen::build_picker() {
         const std::string size = bytes > 0 ? "about " + format_size(bytes) : "";
         auto* z = make_label(r, f_small_, kMuted, size.c_str());
         lv_obj_align(z, LV_ALIGN_LEFT_MID, 72, 0);
-        if (height == kScreenPlays) {
-            auto* tag = make_label(r, f_small_, kText, "what this screen plays");
-            lv_obj_align(tag, LV_ALIGN_RIGHT_MID, -10, 0);
-        } else if (height > kScreenPlays) {
-            auto* tag = make_label(r, f_small_, 0x717171, "shown at 240p here");
-            lv_obj_align(tag, LV_ALIGN_RIGHT_MID, -10, 0);
-        }
         menu_rows_.push_back(r);
-        y += kOptionH;
     }
-    auto* note = make_label(body_, f_small_, kMuted,
-                            "Downloads can take a long time. Playback here is only 240p, so bigger "
-                            "files cost time and space without looking better.");
-    lv_obj_set_pos(note, 10, std::max(y + 3, kBodyH - 25));
-    lv_obj_set_width(note, kW - 20);
-    lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
+    picker_note_ = make_label(body_, f_small_, kText, picker_note(p.options[static_cast<std::size_t>(p.selected)].first));
+    lv_obj_set_pos(picker_note_, 10, kBodyH - 28);
+    lv_obj_set_width(picker_note_, kW - 20);
+    lv_label_set_long_mode(picker_note_, LV_LABEL_LONG_WRAP);
 }
 
 void BrowseScreen::build_account() {
@@ -1564,12 +1580,18 @@ bool BrowseScreen::on_picker_key(uint32_t key) {
     }
     const int n = static_cast<int>(p.options.size());
     int choose = -1;
-    if (key == LV_KEY_UP || key == LV_KEY_DOWN) {
-        const int next = std::clamp(p.selected + (key == LV_KEY_UP ? -1 : 1), 0, n - 1);
-        if (next != p.selected && !menu_rows_.empty()) {
+    const int step = key == LV_KEY_UP ? -1 : key == LV_KEY_DOWN ? 1 : key == LV_KEY_LEFT ? -kPickerRows
+                     : key == LV_KEY_RIGHT ? kPickerRows : 0;
+    if (step != 0) {
+        const int next = std::clamp(p.selected + step, 0, n - 1);
+        const bool sideways = std::abs(step) > 1;
+        // Left and right change the column or do nothing.
+        if (next != p.selected && !menu_rows_.empty() &&
+            !(sideways && next / kPickerRows == p.selected / kPickerRows)) {
             set_selected(menu_rows_[static_cast<std::size_t>(p.selected)], false);
             set_selected(menu_rows_[static_cast<std::size_t>(next)], true);
             p.selected = next;
+            view::set_label_text_if_changed(picker_note_, picker_note(p.options[static_cast<std::size_t>(next)].first));
         }
         return true;
     }
@@ -1602,7 +1624,7 @@ bool BrowseScreen::on_downloads_key(uint32_t key) {
             const auto& v = l.items[static_cast<std::size_t>(l.selected)];
             if (v.state == "done") open_selected();
             else if (v.state == "failed" || v.state == "stopped") start_download(v, v.height);
-            else flash("Still downloading. It plays once it is done.");
+            else flash(selected_plays(l) ? "Still downloading. It plays once it is done." : "Still downloading.");
             return true;
         }
         case 'd':

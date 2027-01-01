@@ -94,6 +94,7 @@ private:
     };
     std::vector<Row> rows_;
     std::vector<lv_obj_t*> menu_rows_;
+    lv_obj_t* picker_note_ = nullptr;  // about the highlighted quality, while the picker shows them
     int shown_list_ = -1;
 
     const lv_font_t* f_logo_ = nullptr;

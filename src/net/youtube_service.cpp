@@ -168,6 +168,7 @@ Video parse_video(const nlohmann::json& j) {
     v.pct = j.value("pct", 0);
     v.height = j.value("height", 0);
     v.size = j.value("size", 0LL);
+    v.offline = j.value("offline", false);
     return v;
 }
 

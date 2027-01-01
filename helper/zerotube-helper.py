@@ -879,13 +879,13 @@ def cmd_resolve(req):
 # ---- downloads ---------------------------------------------------------------
 # Videos kept for watching offline: <Videos>/zerotube/<title> [<id>].mp4, so any
 # file manager or player sees them. The panel shows 240p whatever the file, so
-# the app steers people to small files. One download runs at a time (the CM0
-# has one slow Wi-Fi link); progress reaches the app as {"ev": "dl", "item":
-# {...}}, at most about once a second. What the files themselves do not say
-# (channel, quality, a download a quit cut short) lives in DOWNLOAD_INDEX; a
-# file the index does not know still shows, titled from its name.
+# the app steers people to small files; the big ones are for other screens. One
+# download runs at a time (the CM0 has one slow Wi-Fi link); progress reaches the
+# app as {"ev": "dl", "item": {...}}, at most about once a second. What the files
+# themselves do not say (channel, quality, a download a quit cut short) lives in
+# DOWNLOAD_INDEX; a file the index does not know still shows, titled from its name.
 
-QUALITIES = (144, 240, 360, 480, 720)
+QUALITIES = (144, 240, 360, 480, 720, 1080, 1440, 2160)
 FILE_RE = re.compile(r"\[([\w-]{11})\]\.(mp4|mkv|webm|m4a)$")
 _dl_cv = threading.Condition()
 _dl_queue = []   # vids waiting their turn
@@ -959,10 +959,48 @@ def remove_partials(vid):
         pass
 
 
-def short_side(f):
-    # "240p" is the short side, so a vertical Short's 240x426 counts as 240p.
+def fetched(vid, fs):
+    """Bytes of these files that a stopped download left behind."""
+    marks = ["[%s].f%s." % (vid, f.get("format_id")) for f in fs]
+    size = 0
+    try:
+        with os.scandir(os.path.join(DOWNLOADS, ".partial")) as entries:
+            for e in entries:
+                if any(m in e.name for m in marks):
+                    size += e.stat().st_size
+    except OSError:
+        pass
+    return size
+
+
+def quality(f):
+    """YouTube's own name for the size, as a number: 1080 for "1080p60". The
+    height alone does not tell: a film in cinema shape is 1920x804 and a Short
+    1080x1920, and both are 1080p. Videos in 360 degrees say "1080s"."""
+    m = re.search(r"\b(\d{3,4})[ps]", f.get("format_note") or "")
+    if m:
+        return int(m.group(1))
     w, h = f.get("width") or 0, f.get("height") or 0
     return min(w, h) if w and h else h
+
+
+def direct(fmts):
+    """Those that come as one file, not as a playlist of pieces."""
+    return [f for f in fmts or []
+            if f.get("url") and not (f.get("protocol") or "").startswith(("m3u8", "http_dash"))]
+
+
+def video_at(fmts, q):
+    """The picture to download at this quality, or None. H.264 plays everywhere,
+    but YouTube has it up to 1080p only; above that AV1, which is about half the
+    size of VP9. HDR only when there is nothing else: most screens show it pale.
+    Sizes YouTube made up from a smaller video do not count."""
+    def rank(f):
+        codec = f.get("vcodec") or ""
+        return (codec.startswith("avc1"), f.get("dynamic_range") in (None, "SDR"), codec.startswith("av01"),
+                f.get("tbr") or 0)
+    return max((f for f in fmts if has(f, "vcodec") and quality(f) == q
+                and "upscaled" not in (f.get("format_note") or "")), key=rank, default=None)
 
 
 def fmt_size(f, duration):
@@ -970,6 +1008,13 @@ def fmt_size(f, duration):
     if not size and f.get("tbr") and duration:
         size = f["tbr"] * 125 * duration  # kbit/s -> bytes
     return int(size or 0)
+
+
+def amount(size, rounded):
+    """Bytes as "648 MB" or "2.8 GB", rounded up or down."""
+    if size < 1 << 30:
+        return "%d MB" % rounded(size / (1 << 20))
+    return "%.1f GB" % (rounded(size * 10 / (1 << 30)) / 10)
 
 
 def has(f, kind):
@@ -982,21 +1027,17 @@ def cmd_dl_formats(req):
     if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming", "post_live"):
         raise ValueError("Live streams can't be downloaded")
     dur = info.get("duration") or 0
-    fmts = [f for f in info.get("formats") or []
-            if f.get("url") and not (f.get("protocol") or "").startswith(("m3u8", "http_dash"))]
+    fmts = direct(info.get("formats"))
     audio = [f for f in fmts if has(f, "acodec") and not has(f, "vcodec")]
     best_audio = max([f for f in audio if f.get("ext") == "m4a"] or audio,
                      key=lambda f: f.get("abr") or 0, default=None)
     audio_size = fmt_size(best_audio, dur) if best_audio else 0
     options = []
     for q in QUALITIES:
-        video = [f for f in fmts if has(f, "vcodec") and short_side(f) == q]
-        if not video:
-            continue
-        h264 = [f for f in video if (f.get("vcodec") or "").startswith("avc1")]
-        pick = max(h264 or video, key=lambda f: f.get("tbr") or 0)
-        size = fmt_size(pick, dur) + (0 if has(pick, "acodec") else audio_size)
-        options.append({"height": q, "size": size})
+        video = video_at(fmts, q)
+        if video:
+            size = fmt_size(video, dur) + (0 if has(video, "acodec") else audio_size)
+            options.append({"height": q, "size": size})
     if not options:
         options.append({"height": 0, "size": 0})  # whatever YouTube has
     return {
@@ -1069,7 +1110,8 @@ def run_download(item, cookies):
         total = max(state["planned"], sum(b for _, b in seen.values()))
         pct = min(99, done * 100 // total) if total else 0
         now = time.monotonic()
-        if pct != item["pct"] and now - state["last"] >= 1:
+        back = item.pop("offline", False)
+        if back or (pct != item["pct"] and now - state["last"] >= 1):
             state["last"] = now
             item.update(pct=pct, size=total, done=done)
             emit_dl(item)
@@ -1079,8 +1121,29 @@ def run_download(item, cookies):
             item["state"] = "saving"
             emit_dl(item)
 
+    def choose(ctx):
+        """The quality that was asked for, by YouTube's name for it, which yt-dlp's
+        own rules can't express; if it is gone, the nearest smaller one (`sort`)."""
+        video = video_at(direct(ctx["formats"]), height) if height else None
+        rule = "bv*+ba/b"
+        if video:
+            rule = "{0}+ba[ext=m4a]/{0}+ba/{0}/".format(video["format_id"]) + rule
+        return y.build_format_selector(rule)(ctx)
+
+    def before_retry(n):
+        """A big file takes long enough to lose the Wi-Fi once or twice on the way:
+        give it time to come back, and say so, instead of ten tries in a second."""
+        if not item.get("offline"):
+            item["offline"] = True
+            emit_dl(item)
+        end = time.monotonic() + min(20, 2 ** n)
+        while time.monotonic() < end:
+            if cancelled(item):
+                raise Cancelled()
+            time.sleep(0.5)
+
     if shutil.which("ffmpeg"):
-        fmt = "bv*+ba/b"
+        fmt = choose
     else:
         fmt = "b"  # no way to join separate video and audio: one file that has both
     sort = ["res:%d" % height, "vcodec:h264", "acodec:aac"] if height else ["vcodec:h264", "acodec:aac"]
@@ -1089,18 +1152,25 @@ def run_download(item, cookies):
              merge_output_format="mp4", skip_download=False, continuedl=True, noprogress=True,
              paths={"home": DOWNLOADS, "temp": os.path.join(DOWNLOADS, ".partial")},
              outtmpl={"default": "%(title).90B [%(id)s].%(ext)s"},
-             http_chunk_size=4 << 20,  # ranged GETs dodge googlevideo's throttling
-             retries=10, fragment_retries=10,
+             http_chunk_size=10 << 20,  # ranged GETs dodge googlevideo's throttling (yt-dlp's own size for YouTube)
+             # yt-dlp moves the index to the front of the joined file, for web
+             # servers: that writes it all a second time.
+             postprocessor_args={"merger+ffmpeg_o": ["-movflags", "-faststart"]},
+             retries=40, fragment_retries=10,
+             retry_sleep_functions={"http": before_retry},
              progress_hooks=[progress], postprocessor_hooks=[postprocess]) as y:
         # Pick the formats first: their sizes are the progress total and the
         # free-space check (a hook only sees the one file it is fetching).
         info = y.extract_info("https://www.youtube.com/watch?v=" + vid, download=False)
         fs = info.get("requested_formats") or [info]
         state["planned"] = sum(fmt_size(f, info.get("duration") or 0) for f in fs) or 1
+        # ffmpeg joins picture and sound into a new file before the two are
+        # deleted, which takes the space twice for a moment.
+        need = state["planned"] * (2 if len(fs) > 1 else 1) - fetched(vid, fs) + (64 << 20)
         free = shutil.disk_usage(DOWNLOADS).free
-        if state["planned"] + (64 << 20) > free:
-            raise RuntimeError("Not enough free space (%d MB needed, %d MB free)"
-                               % (state["planned"] >> 20, free >> 20))
+        if need > free:
+            # Short: it has to fit in one row of the list.
+            raise RuntimeError("Needs %s free space, has %s" % (amount(need, math.ceil), amount(free, math.floor)))
         item.update(size=state["planned"])
         emit_dl(item)
         info = y.process_ie_result(info, download=True)
@@ -1152,6 +1222,7 @@ def download_worker():
                 remove_partials(vid)
                 log("download cancelled", vid)
             else:
+                item.pop("offline", None)
                 item.update(state="failed", error=short_error(exc))
                 log("download failed", vid, repr(exc)[:300])
                 emit_dl(item)
